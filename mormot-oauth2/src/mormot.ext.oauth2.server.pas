@@ -220,6 +220,8 @@ type
     function GetCode(const Hash: RawUtf8; out Code: TOAuth2Code): boolean;
     /// mark a code as used by GrantId, keeping it until KeepUntil - false if
     // unknown or already used (atomic)
+    // - Purge() keeps a used code beyond KeepUntil while its grant is not
+    // expired, to detect its replay as long as the grant lives
     function ConsumeCode(const Hash, GrantId: RawUtf8;
       KeepUntil: TUnixTime): boolean;
     /// add a new grant
@@ -235,13 +237,17 @@ type
     /// retrieve a refresh token from its hash
     function GetRefreshToken(const Hash: RawUtf8;
       out Token: TOAuth2RefreshToken): boolean;
-    /// set the UsedAt time of an unused refresh token - false if unknown or
-    // already used (atomic)
-    function ConsumeRefreshToken(const Hash: RawUtf8; Now: TUnixTime): boolean;
+    /// set the UsedAt time of an unused refresh token and store its
+    // Successor, in a single atomic step - false if unknown or already used
+    // - a concurrent reader never sees the token used without its successor,
+    // so LatestGeneration() is always the generation following a used token
+    function RotateRefreshToken(const Hash: RawUtf8; Now: TUnixTime;
+      const Successor: TOAuth2RefreshToken): boolean;
     /// the highest Generation of the refresh tokens of a grant, 0 if none
     function LatestGeneration(const GrantId: RawUtf8): integer;
     /// delete the pending authorizations, codes, refresh tokens and grants
-    // whose ExpiresAt is reached, and - if IdleClientsBefore > 0 - the dynamic
+    // whose ExpiresAt is reached - but a used code is kept while its grant is
+    // not expired (its ExpiresAt may be extended by refreshes), and - if IdleClientsBefore > 0 - the dynamic
     // clients unused since IdleClientsBefore and without any live grant
     procedure Purge(Now, IdleClientsBefore: TUnixTime);
   end;
@@ -259,6 +265,7 @@ type
     fClientCount, fPendingCount, fCodeCount, fGrantCount, fTokenCount: integer;
     fClients, fPendings, fCodes, fGrants, fTokens: TDynArrayHashed;
     function HasLiveGrant(const ClientId: RawUtf8; Now: TUnixTime): boolean;
+    procedure PurgeCodes(Now: TUnixTime);
   public
     /// initialize the empty store
     constructor Create; virtual;
@@ -286,7 +293,8 @@ type
     function AddRefreshToken(const Token: TOAuth2RefreshToken): boolean;
     function GetRefreshToken(const Hash: RawUtf8;
       out Token: TOAuth2RefreshToken): boolean;
-    function ConsumeRefreshToken(const Hash: RawUtf8; Now: TUnixTime): boolean;
+    function RotateRefreshToken(const Hash: RawUtf8; Now: TUnixTime;
+      const Successor: TOAuth2RefreshToken): boolean;
     function LatestGeneration(const GrantId: RawUtf8): integer;
     procedure Purge(Now, IdleClientsBefore: TUnixTime);
   end;
@@ -381,6 +389,18 @@ type
     ExpiresAt: TUnixTime;
   end;
 
+  /// an entry of the TOAuth2ResourceServer grant cache
+  TOAuth2GrantCacheEntry = record
+    /// the grant identifier - the hash key
+    GrantId: RawUtf8;
+    /// when this entry is no longer trusted
+    ExpiresAt: TUnixTime;
+    /// the cached OnGrantActive answer
+    Active: boolean;
+  end;
+  /// the entries of the TOAuth2ResourceServer grant cache
+  TOAuth2GrantCacheEntryDynArray = array of TOAuth2GrantCacheEntry;
+
   /// a protected resource (RFC 6750 / RFC 9728) verifying the JWT access
   // tokens of a TOAuth2Server, e.g. for an MCP server
   // - thread-safe
@@ -392,9 +412,16 @@ type
     fScopesSupported: TRawUtf8DynArray;
     fClock: TOnOAuth2Clock;
     fOnGrantActive: TOnOAuth2GrantActive;
-    fGrantCache: TSynDictionary;
+    fCacheSeconds: integer;
+    fCacheSafe: TLightLock;
+    fCache: TOAuth2GrantCacheEntryDynArray;
+    fCacheCount: integer;
+    fCacheHash: TDynArrayHashed;
+    fCachePurge: TUnixTime;
     function GetNow: TUnixTime;
     function IsGrantActive(const GrantId: RawUtf8): boolean;
+    procedure CacheGrant(const GrantId: RawUtf8; Active: boolean;
+      Now: TUnixTime);
   public
     /// initialize the resource server
     // - aIssuer is the authorization server issuer, aResource the RFC 8707
@@ -572,7 +599,9 @@ type
       Resource: RawUtf8; const Scopes: TRawUtf8DynArray; Now,
       ExpiresAt: TUnixTime): TOAuth2Grant;
     function NewRefreshToken(const GrantId: RawUtf8; Generation: integer;
-      Now: TUnixTime): RawUtf8;
+      Now: TUnixTime; out Stored: TOAuth2RefreshToken): RawUtf8; overload;
+    function NewRefreshToken(const GrantId: RawUtf8; Generation: integer;
+      Now: TUnixTime): RawUtf8; overload;
     function NewAccessToken(const Grant: TOAuth2Grant;
       const Scopes: TRawUtf8DynArray; Now: TUnixTime): RawUtf8;
     function TokenFromCode(const Client: TOAuth2ClientInfo;
@@ -849,7 +878,8 @@ end;
 // split an absolute URL into its origin and its path without trailing '/'
 function SplitUrl(const Url: RawUtf8; out Origin, Path: RawUtf8): boolean;
 var
-  p: PtrInt;
+  p, i: PtrInt;
+  authority, host, port: RawUtf8;
 begin
   result := false;
   p := PosEx('://', Url);
@@ -873,10 +903,50 @@ begin
           (Path[length(Path)] = '/') do
       SetLength(Path, length(Path) - 1);
   end;
+  // the whole host is compared, and the port is checked separately
+  if IdemPChar(pointer(Origin), 'HTTPS://') then
+    authority := copy(Origin, 9, maxInt)
+  else if IdemPChar(pointer(Origin), 'HTTP://') then
+    authority := copy(Origin, 8, maxInt)
+  else
+    exit;
+  if (authority = '') or
+     (PosExChar('@', authority) > 0) then
+    exit;
+  if authority[1] = '[' then
+  begin
+    p := PosExChar(']', authority) + 1; // IPv6 literal
+    if p = 1 then
+      exit;
+  end
+  else
+    p := PosExChar(':', authority);
+  if p <= 1 then
+    p := length(authority) + 1;
+  host := copy(authority, 1, p - 1);
+  port := copy(authority, p, maxInt);
+  if port <> '' then
+  begin
+    if (port[1] <> ':') or
+       (length(port) < 2) or
+       (length(port) > 6) then
+      exit;
+    for i := 2 to length(port) do
+      if not (port[i] in ['0'..'9']) then
+        exit;
+    i := Utf8ToInteger(copy(port, 2, 5), 0);
+    if (i < 1) or
+       (i > 65535) then
+      exit;
+  end;
+  if (host = '') or
+     (PosExChar(':', host) > 0) and
+     (host[1] <> '[') then
+    exit;
   result := IdemPChar(pointer(Origin), 'HTTPS://') or
-            IdemPChar(pointer(Origin), 'HTTP://LOCALHOST') or
-            IdemPChar(pointer(Origin), 'HTTP://127.0.0.1') or
-            IdemPChar(pointer(Origin), 'HTTP://[::1]');
+            IdemPropNameU(host, 'localhost') or
+            (host = '127.0.0.1') or
+            (host = '[::1]');
 end;
 
 function ToDynArray(const Values: array of RawUtf8): TRawUtf8DynArray;
@@ -1070,6 +1140,7 @@ type
   PCode = ^TOAuth2Code;
   PToken = ^TOAuth2RefreshToken;
   PGrant = ^TOAuth2Grant;
+  PGrantCacheEntry = ^TOAuth2GrantCacheEntry;
 
 // delete the items whose TUnixTime at ExpiresOffset is reached
 procedure PurgeExpired(var Hashed: TDynArrayHashed; ExpiresOffset: PtrInt;
@@ -1355,10 +1426,11 @@ begin
   end;
 end;
 
-function TOAuth2MemoryStore.ConsumeRefreshToken(const Hash: RawUtf8;
-  Now: TUnixTime): boolean;
+function TOAuth2MemoryStore.RotateRefreshToken(const Hash: RawUtf8;
+  Now: TUnixTime; const Successor: TOAuth2RefreshToken): boolean;
 var
   i: PtrInt;
+  added: boolean;
 begin
   result := false;
   fSafe.Lock;
@@ -1367,7 +1439,12 @@ begin
     if (i < 0) or
        (fToken[i].UsedAt <> 0) then
       exit;
+    // check the successor first: nothing is changed if it can't be added
+    if fTokens.FindHashed(Successor.Hash) >= 0 then
+      exit;
     fToken[i].UsedAt := Now;
+    i := fTokens.FindHashedForAdding(Successor.Hash, added);
+    fToken[i] := Successor;
     result := true;
   finally
     fSafe.UnLock;
@@ -1388,6 +1465,31 @@ begin
   finally
     fSafe.UnLock;
   end;
+end;
+
+procedure TOAuth2MemoryStore.PurgeCodes(Now: TUnixTime);
+var
+  i, g: PtrInt;
+  deleted: boolean;
+begin
+  // a used code is kept as long as its grant, even extended by refreshes,
+  // to detect its replay - called within fSafe.Lock
+  deleted := false;
+  for i := fCodeCount - 1 downto 0 do
+    if fCode[i].ExpiresAt <= Now then
+    begin
+      if fCode[i].GrantId <> '' then
+      begin
+        g := fGrants.FindHashed(fCode[i].GrantId);
+        if (g >= 0) and
+           (fGrant[g].ExpiresAt > Now) then
+          continue;
+      end;
+      fCodes.DynArray^.Delete(i);
+      deleted := true;
+    end;
+  if deleted then
+    fCodes.ForceReHash;
 end;
 
 function TOAuth2MemoryStore.HasLiveGrant(const ClientId: RawUtf8;
@@ -1413,7 +1515,7 @@ begin
   fSafe.Lock;
   try
     PurgeExpired(fPendings, PtrInt(@PPending(nil)^.ExpiresAt), Now);
-    PurgeExpired(fCodes, PtrInt(@PCode(nil)^.ExpiresAt), Now);
+    PurgeCodes(Now);
     PurgeExpired(fTokens, PtrInt(@PToken(nil)^.ExpiresAt), Now);
     PurgeExpired(fGrants, PtrInt(@PGrant(nil)^.ExpiresAt), Now);
     if IdleClientsBefore <= 0 then
@@ -2068,16 +2170,22 @@ begin
 end;
 
 function TOAuth2Server.NewRefreshToken(const GrantId: RawUtf8;
+  Generation: integer; Now: TUnixTime; out Stored: TOAuth2RefreshToken): RawUtf8;
+begin
+  result := OAuth2RandomToken;
+  Stored.Hash := OAuth2TokenHash(result);
+  Stored.GrantId := GrantId;
+  Stored.Generation := Generation;
+  Stored.ExpiresAt := Now + fSettings.RefreshTokenSeconds;
+  Stored.UsedAt := 0;
+end;
+
+function TOAuth2Server.NewRefreshToken(const GrantId: RawUtf8;
   Generation: integer; Now: TUnixTime): RawUtf8;
 var
   t: TOAuth2RefreshToken;
 begin
-  result := OAuth2RandomToken;
-  t.Hash := OAuth2TokenHash(result);
-  t.GrantId := GrantId;
-  t.Generation := Generation;
-  t.ExpiresAt := Now + fSettings.RefreshTokenSeconds;
-  t.UsedAt := 0;
+  result := NewRefreshToken(GrantId, Generation, Now, t);
   if not fStore.AddRefreshToken(t) then
     raise EOAuth2Server.CreateUtf8('%: refresh token not stored', [self]);
 end;
@@ -2169,7 +2277,7 @@ function TOAuth2Server.TokenFromRefresh(const Client: TOAuth2ClientInfo;
   const Refresh, Scope, Resource: RawUtf8;
   out Token: TOAuth2TokenResponse; out Description: RawUtf8): TOAuth2Error;
 var
-  t: TOAuth2RefreshToken;
+  t, next: TOAuth2RefreshToken;
   g: TOAuth2Grant;
   hash: RawUtf8;
   scopes: TRawUtf8DynArray;
@@ -2222,10 +2330,14 @@ begin
       Description := 'the scope exceeds the grant';
       exit;
     end;
-  // exactly one of several parallel refreshes consumes the token
-  if not fStore.ConsumeRefreshToken(hash, now) then
+  // exactly one of several parallel refreshes consumes the token, and
+  // stores its successor in the same atomic step
+  Token.RefreshToken := NewRefreshToken(g.Id, t.Generation + 1, now, next);
+  if not fStore.RotateRefreshToken(hash, now, next) then
+  begin
+    Token.RefreshToken := '';
     exit;
-  Token.RefreshToken := NewRefreshToken(g.Id, t.Generation + 1, now);
+  end;
   // the grant outlives both its new refresh token and its new access token
   if fSettings.RefreshTokenSeconds > fSettings.AccessTokenSeconds then
     fStore.ExtendGrant(g.Id, now + fSettings.RefreshTokenSeconds)
@@ -2677,14 +2789,14 @@ begin
     doc.AddValue('scopes_supported', ScopesJson(fScopesSupported));
   doc.AddValue('bearer_methods_supported', _ArrFast(['header']));
   fMetadata := doc.ToJson;
-  if aGrantCacheSeconds > 0 then
-    fGrantCache := TSynDictionary.Create(TypeInfo(TRawUtf8DynArray),
-      TypeInfo(TBooleanDynArray), false, aGrantCacheSeconds);
+  fCacheSeconds := aGrantCacheSeconds;
+  fCacheSafe.Init;
+  fCacheHash.InitSpecific(TypeInfo(TOAuth2GrantCacheEntryDynArray), fCache,
+    ptRawUtf8, @fCacheCount);
 end;
 
 destructor TOAuth2ResourceServer.Destroy;
 begin
-  fGrantCache.Free;
   if fOwnJwt then
     fJwt.Free;
   inherited Destroy;
@@ -2698,26 +2810,60 @@ begin
     result := UnixTimeUtc;
 end;
 
-function TOAuth2ResourceServer.IsGrantActive(const GrantId: RawUtf8): boolean;
+procedure TOAuth2ResourceServer.CacheGrant(const GrantId: RawUtf8;
+  Active: boolean; Now: TUnixTime);
+var
+  i: PtrInt;
+  added: boolean;
 begin
-  if (fGrantCache <> nil) and
-     fGrantCache.FindAndCopy(GrantId, result, {updatetimeout=}false) then
+  if fCacheSeconds <= 0 then
     exit;
-  result := fOnGrantActive(GrantId);
-  if fGrantCache <> nil then
-  begin
-    fGrantCache.AddOrUpdate(GrantId, result);
-    fGrantCache.DeleteDeprecated;
+  fCacheSafe.Lock;
+  try
+    // purge the stale entries at most once per cache delay
+    if Now >= fCachePurge then
+    begin
+      PurgeExpired(fCacheHash, PtrInt(@PGrantCacheEntry(nil)^.ExpiresAt), Now);
+      fCachePurge := Now + fCacheSeconds;
+    end;
+    i := fCacheHash.FindHashedForAdding(GrantId, added);
+    fCache[i].GrantId := GrantId;
+    fCache[i].ExpiresAt := Now + fCacheSeconds;
+    fCache[i].Active := Active;
+  finally
+    fCacheSafe.UnLock;
   end;
 end;
 
-procedure TOAuth2ResourceServer.GrantRevoked(const aGrantId: RawUtf8);
+function TOAuth2ResourceServer.IsGrantActive(const GrantId: RawUtf8): boolean;
 var
-  revoked: boolean;
+  i: PtrInt;
+  now: TUnixTime;
 begin
-  revoked := false;
-  if fGrantCache <> nil then
-    fGrantCache.AddOrUpdate(aGrantId, revoked);
+  now := GetNow;
+  if fCacheSeconds > 0 then
+  begin
+    fCacheSafe.Lock;
+    try
+      // an entry is trusted only until its own deadline
+      i := fCacheHash.FindHashed(GrantId);
+      if (i >= 0) and
+         (now < fCache[i].ExpiresAt) then
+      begin
+        result := fCache[i].Active;
+        exit;
+      end;
+    finally
+      fCacheSafe.UnLock;
+    end;
+  end;
+  result := fOnGrantActive(GrantId); // outside the lock
+  CacheGrant(GrantId, result, now);
+end;
+
+procedure TOAuth2ResourceServer.GrantRevoked(const aGrantId: RawUtf8);
+begin
+  CacheGrant(aGrantId, {active=}false, GetNow);
 end;
 
 function TOAuth2ResourceServer.Verify(const aAuthorization: RawUtf8;

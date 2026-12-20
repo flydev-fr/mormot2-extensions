@@ -550,6 +550,7 @@ end;
 
 procedure TTestOAuth2Server.RefreshRotation;
 var
+  rt, rt2, next: TOAuth2RefreshToken;
   t, t1, t2, t3: TOAuth2TokenResponse;
   access: TOAuth2AccessToken;
 begin
@@ -588,6 +589,27 @@ begin
   // expiry of a refresh token
   inc(fNow, 31 * SecsPerDay);
   CheckEqual(Refresh('', t3.RefreshToken, t, BASIC_APP), HTTP_BADREQUEST);
+  // the store rotates a refresh token atomically: a used token is never
+  // visible without its successor
+  NewServer(30);
+  Check(NewTokens('public-app', t1));
+  Check(fServer.Store.GetRefreshToken(OAuth2TokenHash(t1.RefreshToken), rt));
+  CheckEqual(fServer.Store.LatestGeneration(rt.GrantId), 1);
+  next.Hash := OAuth2TokenHash(t1.RefreshToken); // existing successor hash
+  next.GrantId := rt.GrantId;
+  next.Generation := 2;
+  next.ExpiresAt := fNow + 60;
+  next.UsedAt := 0;
+  Check(not fServer.Store.RotateRefreshToken(next.Hash, fNow, next));
+  Check(fServer.Store.GetRefreshToken(next.Hash, rt));
+  CheckEqual(rt.UsedAt, 0, 'nothing changed');
+  next.Hash := OAuth2TokenHash('successor');
+  Check(fServer.Store.RotateRefreshToken(rt.Hash, fNow, next));
+  Check(fServer.Store.GetRefreshToken(next.Hash, rt2), 'successor stored');
+  CheckEqual(fServer.Store.LatestGeneration(rt.GrantId), 2);
+  next.Hash := OAuth2TokenHash('another');
+  Check(not fServer.Store.RotateRefreshToken(rt.Hash, fNow, next), 'once');
+  Check(not fServer.Store.GetRefreshToken(next.Hash, rt2), 'not stored');
   // grace delay: a parallel refresh does not revoke the grant
   NewServer(30);
   Check(NewTokens('public-app', t1));
@@ -809,7 +831,18 @@ begin
 end;
 
 procedure TTestOAuth2Server.BearerVerification;
+const
+  BAD_RESOURCES: array[0..7] of RawUtf8 = (
+    'http://localhost.example.com/mcp', 'http://127.0.0.10/mcp',
+    'http://127.0.0.1.example.com/mcp', 'http://[::1].example.com/mcp',
+    'http://localhost:99999/mcp', 'http://localhost:80x/mcp',
+    'http://user@localhost/mcp', 'http://example.com/mcp');
+  GOOD_RESOURCES: array[0..4] of RawUtf8 = (
+    'http://localhost/mcp', 'http://127.0.0.1:8080/mcp',
+    'http://[::1]:8080/mcp', 'http://LocalHost:1/mcp',
+    'https://api.example.com:8443/mcp');
 var
+  i: PtrInt;
   t, t2: TOAuth2TokenResponse;
   access: TOAuth2AccessToken;
   forged: RawUtf8;
@@ -879,6 +912,50 @@ begin
   finally
     rs.Free;
   end;
+  // without notification: a cached answer is trusted only for its delay,
+  // even if the token keeps being presented
+  Check(NewTokens('public-app', t));
+  rs := fServer.NewResourceServer(MCP, []);
+  try
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeNone));
+    Check(fServer.RevokeGrant(access.GrantId));
+    for i := 1 to 9 do
+    begin
+      inc(fNow);
+      CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+        ord(oeNone), 'cached');
+    end;
+    inc(fNow, 2);
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeInvalidToken), 'cache delay elapsed');
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeInvalidToken), 'revocation cached');
+  finally
+    rs.Free;
+  end;
+  fNow := UnixTimeUtc;
+  // only the whole loopback host is accepted on http
+  for i := 0 to high(BAD_RESOURCES) do
+  begin
+    rs := nil;
+    try
+      rs := TOAuth2ResourceServer.Create(ISSUER, BAD_RESOURCES[i],
+        fServer.Jwt, []);
+      CheckUtf8(false, BAD_RESOURCES[i]);
+    except
+      on E: EOAuth2Server do
+        Check(rs = nil);
+    end;
+    rs.Free;
+  end;
+  for i := 0 to high(GOOD_RESOURCES) do
+  begin
+    rs := TOAuth2ResourceServer.Create(ISSUER, GOOD_RESOURCES[i],
+      fServer.Jwt, []);
+    CheckEqual(rs.Resource, GOOD_RESOURCES[i]);
+    rs.Free;
+  end;
   // RFC 6750 / RFC 9728 challenges
   CheckEqual(fResource.WwwAuthenticate(oeInvalidRequest, []),
     'Bearer resource_metadata="https://api.example.com/.well-known/' +
@@ -897,6 +974,9 @@ end;
 
 procedure TTestOAuth2Server.PurgeExpired;
 var
+  t, t2: TOAuth2TokenResponse;
+  access: TOAuth2AccessToken;
+  code: RawUtf8;
   r: TOAuth2ServerResponse;
   p: TOAuth2PendingAuthorization;
   c: TOAuth2Code;
@@ -921,6 +1001,23 @@ begin
   fServer.Purge;
   Check(not fServer.Store.GetClient(id, cl), 'unused dynamic client');
   Check(fServer.Store.GetClient('public-app', cl), 'static client');
+  // a used code is kept as long as its grant, extended by refreshes
+  NewServer;
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t), HTTP_SUCCESS);
+  CheckEqual(ord(fResource.Verify('Bearer ' + t.AccessToken, [], access)),
+    ord(oeNone));
+  inc(fNow, 29 * SecsPerDay);
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_SUCCESS);
+  inc(fNow, 2 * SecsPerDay); // beyond the initial grant expiry
+  fServer.Purge;
+  Check(fServer.GrantActive(access.GrantId), 'extended grant');
+  Check(fServer.Store.GetCode(OAuth2TokenHash(code), c), 'used code kept');
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t), HTTP_BADREQUEST);
+  Check(not fServer.GrantActive(access.GrantId), 'replay revoked the grant');
+  inc(fNow, 31 * SecsPerDay);
+  fServer.Purge;
+  Check(not fServer.Store.GetCode(OAuth2TokenHash(code), c), 'grant expired');
 end;
 
 procedure TTestOAuth2Server.HttpRoundTrip;
