@@ -5,7 +5,7 @@ Pure mORMot 2 OAuth 2.1: an authorization server, a resource server guard and a 
 ## Units
 - `mormot.ext.oauth2`: shared building blocks. RFC 6749 errors and token responses, PKCE S256 (RFC 7636), redirect URI rules (exact, `/*` prefix, RFC 8252 any-port loopback), scopes, secure random tokens, well-known paths.
 - `mormot.ext.oauth2.server`: authorization server and resource server.
-  - Endpoints: RFC 8414 metadata, `authorize`, `token`, RFC 7009 `revoke`, RFC 7591 `register` (optional).
+  - Endpoints: RFC 8414 metadata, `authorize`, `token`, RFC 7009 `revoke`, RFC 7662 `introspect` (optional, for the confidential clients listed in `IntrospectionClients`, restricted to their resources by `OnIntrospectAudience`), RFC 7591 `register` (optional).
   - The code flow requires PKCE S256 and supports RFC 8707 `resource`. Every redirect carries RFC 9207 `iss`.
   - Refresh tokens rotate, and reusing one revokes the whole grant.
   - Access tokens are JWTs signed by any mORMot `TJwtAbstract`.
@@ -13,7 +13,7 @@ Pure mORMot 2 OAuth 2.1: an authorization server, a resource server guard and a 
 - `mormot.ext.oauth2.client`: provider-agnostic client.
   - RFC 8414 discovery, falling back to OpenID Connect discovery.
   - Code flow with PKCE, checking `state` and RFC 9207 `iss`.
-  - Refresh, `client_credentials`, revocation and RFC 7591 registration.
+  - Refresh, `client_credentials`, revocation, RFC 7662 introspection and RFC 7591 registration.
   - A thread-safe token holder that refreshes ahead of expiry.
   - An RFC 8252 loopback receiver for CLI and desktop apps.
 
@@ -86,7 +86,7 @@ The two demos work together: start the server, then run `oauth2.client.demo http
 `test/oauth2.tests.dpr` covers the core, client and server units. It also runs an end-to-end test of the client against the server over HTTP. Every test server listens on `127.0.0.1` only.
 
 ## Not included
-RFC 7662 introspection, DPoP, `private_key_jwt`, an ORM store and OpenID Connect `id_token`.
+DPoP, `private_key_jwt`, an ORM store and OpenID Connect `id_token`.
 
 ## Tested compilers (2026-12-20)
 - Delphi 13.2 Florence (Win64)

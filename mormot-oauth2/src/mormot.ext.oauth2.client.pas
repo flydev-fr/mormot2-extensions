@@ -4,7 +4,8 @@ unit mormot.ext.oauth2.client;
 // OAuth 2.1 client - pure mORMot 2, provider-agnostic
 // - RFC 8414 discovery, authorization code flow with PKCE S256 (RFC 7636),
 // RFC 9207 "iss" check, refresh and client credentials grants, RFC 7009
-// revocation, RFC 7591 dynamic registration, RFC 8707 resource indicators,
+// revocation, RFC 7662 introspection, RFC 7591 dynamic registration, RFC 8707
+// resource indicators,
 // a thread-safe token holder and a RFC 8252 loopback redirect receiver
 // -----------------------------------------------------------------------------
 
@@ -20,6 +21,7 @@ uses
   mormot.core.unicode,
   mormot.core.text,
   mormot.core.buffers,
+  mormot.core.data,
   mormot.core.json,
   mormot.core.variants,
   mormot.net.sock,
@@ -73,7 +75,8 @@ type
 { ************ OAuth 2.1 client }
 
 type
-  /// how the client authenticates to the token, revocation endpoints
+  /// how the client authenticates to the token, revocation and introspection
+  // endpoints
   // - ocaDefault: ocaNone without ClientSecret, else ocaSecretBasic - or
   // ocaSecretPost when the server metadata only lists "client_secret_post"
   // - ocaNone: a public client, which sends its client_id in the body
@@ -106,6 +109,8 @@ type
     TokenEndpoint: RawUtf8;
     /// the RFC 7009 revocation endpoint, if any
     RevocationEndpoint: RawUtf8;
+    /// the RFC 7662 introspection endpoint, if any
+    IntrospectionEndpoint: RawUtf8;
     /// the RFC 7591 registration endpoint, if any
     RegistrationEndpoint: RawUtf8;
     /// the default redirect URI of the authorization code flow
@@ -155,6 +160,34 @@ type
     Json: RawUtf8;
   end;
 
+  /// a decoded RFC 7662 introspection response
+  // - for an inactive token, Active is false and the other members are void
+  // - TokenType is 'Bearer' for an access token of TOAuth2Server, and '' for
+  // a refresh token: a resource server accepts a token only if it is active,
+  // of TokenType 'Bearer' and its Audience lists the resource
+  TOAuth2Introspection = record
+    /// true if the token is currently active
+    Active: boolean;
+    /// the "scope" member, space-separated
+    Scope: RawUtf8;
+    /// the "client_id" member
+    ClientId: RawUtf8;
+    /// the "sub" member
+    Subject: RawUtf8;
+    /// the "aud" member, a string or an array of strings
+    Audience: TRawUtf8DynArray;
+    /// the "iss" member
+    Issuer: RawUtf8;
+    /// the "exp" member, as Unix time - 0 if not sent
+    ExpiresAt: TUnixTime;
+    /// the "iat" member, as Unix time - 0 if not sent
+    IssuedAt: TUnixTime;
+    /// the "token_type" member
+    TokenType: RawUtf8;
+    /// the "jti" member
+    Jti: RawUtf8;
+  end;
+
   /// a generic OAuth 2.1 client
   // - authorization code flow with PKCE S256 only, refresh token and client
   // credentials grants, revocation, dynamic registration and discovery
@@ -170,11 +203,15 @@ type
     fMetadata: RawUtf8;
     fTokenPostOnly: boolean;
     fRevokePostOnly: boolean;
+    fIntrospectPostOnly: boolean;
     procedure CheckEndpoint(const Url, What: RawUtf8);
     function EffectiveAuth(PostOnly: boolean): TOAuth2ClientAuth;
     function Call(const Method, Url, Header, Body, ContentType,
       What: RawUtf8; out Response: RawUtf8): integer;
     procedure AddClientAuth(var Body, Header: RawUtf8; PostOnly: boolean);
+    function AuthenticatedPost(const Url, What: RawUtf8;
+      const Params: array of RawUtf8; PostOnly: boolean;
+      out Response: RawUtf8): integer;
     procedure CheckResponse(const aAuthorization: TOAuth2Authorization;
       const aState, aIss: RawUtf8);
     function TokenRequest(const Params: array of RawUtf8;
@@ -226,6 +263,13 @@ type
     /// revoke an access or refresh token (RFC 7009)
     // - aTokenTypeHint may be 'access_token' or 'refresh_token'
     procedure Revoke(const aToken: RawUtf8; const aTokenTypeHint: RawUtf8 = '');
+    /// introspect an access or refresh token (RFC 7662)
+    // - aTokenTypeHint may be 'access_token' or 'refresh_token'
+    // - the client authenticates as on the token endpoint: the server only
+    // answers confidential clients it allows to introspect
+    // - an empty aToken returns an inactive result without any request
+    function Introspect(const aToken: RawUtf8;
+      const aTokenTypeHint: RawUtf8 = ''): TOAuth2Introspection;
     /// register this client dynamically (RFC 7591)
     // - aMetadataJson is the client metadata, e.g.
     // ! {"client_name":"My App","redirect_uris":["http://127.0.0.1/callback"],
@@ -561,23 +605,32 @@ begin
   end;
 end;
 
-function TOAuth2Client.TokenRequest(const Params: array of RawUtf8;
-  const What: RawUtf8): TOAuth2TokenResponse;
+function TOAuth2Client.AuthenticatedPost(const Url, What: RawUtf8;
+  const Params: array of RawUtf8; PostOnly: boolean;
+  out Response: RawUtf8): integer;
 var
-  body, header, response, desc: RawUtf8;
-  status: integer;
-  err: TOAuth2Error;
+  body, header: RawUtf8;
 begin
   body := OAuth2Form(Params);
   header := '';
   try
-    AddClientAuth(body, header, fTokenPostOnly);
-    status := Call('POST', fConfig.TokenEndpoint, header, body,
-      FORM_CONTENT_TYPE, What, response);
+    AddClientAuth(body, header, PostOnly);
+    result := Call('POST', Url, header, body, FORM_CONTENT_TYPE, What, Response);
   finally
     FillZero(body);
     FillZero(header);
   end;
+end;
+
+function TOAuth2Client.TokenRequest(const Params: array of RawUtf8;
+  const What: RawUtf8): TOAuth2TokenResponse;
+var
+  response, desc: RawUtf8;
+  status: integer;
+  err: TOAuth2Error;
+begin
+  status := AuthenticatedPost(fConfig.TokenEndpoint, What, Params,
+    fTokenPostOnly, response);
   try
     if status <> HTTP_SUCCESS then
       RaiseResponse(status, response, What);
@@ -669,11 +722,14 @@ begin
   Endpoint('authorization_endpoint', c.AuthorizationEndpoint, false);
   Endpoint('token_endpoint', c.TokenEndpoint, true);
   Endpoint('revocation_endpoint', c.RevocationEndpoint, false);
+  Endpoint('introspection_endpoint', c.IntrospectionEndpoint, false);
   Endpoint('registration_endpoint', c.RegistrationEndpoint, false);
   c.IssParameterSupported :=
     doc.B['authorization_response_iss_parameter_supported'];
   fTokenPostOnly := SecretPostOnly('token_endpoint_auth_methods_supported');
   fRevokePostOnly := SecretPostOnly('revocation_endpoint_auth_methods_supported');
+  fIntrospectPostOnly :=
+    SecretPostOnly('introspection_endpoint_auth_methods_supported');
   fConfig := c;
   fMetadata := aJson;
 end;
@@ -841,24 +897,80 @@ end;
 
 procedure TOAuth2Client.Revoke(const aToken, aTokenTypeHint: RawUtf8);
 var
-  body, header, response: RawUtf8;
+  response: RawUtf8;
   status: integer;
 begin
   if aToken = '' then
     exit;
-  body := OAuth2Form(['token', aToken, 'token_type_hint', aTokenTypeHint]);
-  header := '';
-  try
-    AddClientAuth(body, header, fRevokePostOnly);
-    status := Call('POST', fConfig.RevocationEndpoint, header, body,
-      FORM_CONTENT_TYPE, 'revocation', response);
-  finally
-    FillZero(body);
-    FillZero(header);
-  end;
+  status := AuthenticatedPost(fConfig.RevocationEndpoint, 'revocation',
+    ['token', aToken, 'token_type_hint', aTokenTypeHint], fRevokePostOnly,
+    response);
   // RFC 7009 2.2: 200 whether the token was valid or not
   if status <> HTTP_SUCCESS then
     RaiseResponse(status, response, 'revocation');
+end;
+
+function TOAuth2Client.Introspect(const aToken,
+  aTokenTypeHint: RawUtf8): TOAuth2Introspection;
+var
+  response: RawUtf8;
+  status: integer;
+  doc: TDocVariantData;
+  arr: PDocVariantData;
+  i: PtrInt;
+
+  // a JSON string member only: a number or an object is never coerced
+  function Text(const Name: RawUtf8): RawUtf8;
+  var
+    j: PtrInt;
+  begin
+    result := '';
+    j := doc.GetValueIndex(Name);
+    if (j >= 0) and
+       VarIsString(doc.Values[j]) then
+      VariantToUtf8(doc.Values[j], result);
+  end;
+
+begin
+  Finalize(result);
+  FillCharFast(result, SizeOf(result), 0);
+  if aToken = '' then
+    exit;
+  status := AuthenticatedPost(fConfig.IntrospectionEndpoint, 'introspection',
+    ['token', aToken, 'token_type_hint', aTokenTypeHint], fIntrospectPostOnly,
+    response);
+  if status <> HTTP_SUCCESS then
+    RaiseResponse(status, response, 'introspection');
+  // RFC 7662 2.2: "active" is a JSON boolean - never trust anything else,
+  // and the member names are case-sensitive
+  i := -1;
+  if doc.InitJson(response, JSON_FAST + [dvoNameCaseSensitive]) and
+     (doc.Kind = dvObject) then
+    i := doc.GetValueIndex('active');
+  if (i < 0) or
+     (TVarData(doc.Values[i]).VType <> varBoolean) then
+    RaiseOAuth2(oeServerError, 'invalid introspection response', status);
+  if not TVarData(doc.Values[i]).VBoolean then
+    exit;
+  result.Active := true;
+  result.Scope := Text('scope');
+  result.ClientId := Text('client_id');
+  result.Subject := Text('sub');
+  result.Issuer := Text('iss');
+  result.ExpiresAt := doc.I['exp'];
+  result.IssuedAt := doc.I['iat'];
+  result.TokenType := Text('token_type');
+  result.Jti := Text('jti');
+  // "aud" is a string or an array of strings
+  i := doc.GetValueIndex('aud');
+  if i < 0 then
+    exit;
+  if VarIsString(doc.Values[i]) then
+    AddRawUtf8(result.Audience, VariantToUtf8(doc.Values[i]))
+  else if _SafeArray(doc.Values[i], arr) then
+    for i := 0 to arr^.Count - 1 do
+      if VarIsString(arr^.Values[i]) then
+        AddRawUtf8(result.Audience, VariantToUtf8(arr^.Values[i]));
 end;
 
 function TOAuth2Client.Register(const aMetadataJson,

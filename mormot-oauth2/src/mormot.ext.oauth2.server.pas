@@ -4,9 +4,9 @@ unit mormot.ext.oauth2.server;
 // OAuth 2.1 authorization server, and resource server helpers - pure mORMot 2
 // - authorization code flow with mandatory PKCE S256 (RFC 7636), refresh
 // token rotation with reuse detection (RFC 9700), client authentication none,
-// client_secret_basic or client_secret_post, RFC 7009 revocation, RFC 7591
-// dynamic client registration, RFC 8414 metadata, RFC 8707 resource
-// indicators, RFC 9207 "iss" authorization response parameter
+// client_secret_basic or client_secret_post, RFC 7009 revocation, RFC 7662
+// introspection, RFC 7591 dynamic client registration, RFC 8414 metadata,
+// RFC 8707 resource indicators, RFC 9207 "iss" authorization response parameter
 // - JWT access tokens signed by any mORMot TJwtAbstract (HS256 by default),
 // verified on the resource side with the RFC 6750 / RFC 9728 challenge and
 // the RFC 9728 protected resource metadata
@@ -535,6 +535,11 @@ type
     /// accept the client_credentials grant, for confidential clients
     // registered for it by AddClient() - default false
     ClientCredentials: boolean;
+    /// the client_id of the confidential clients allowed to call the RFC 7662
+    // introspection endpoint, e.g. resource servers running in another process
+    // - nil (default) disables the endpoint, which is then absent from the
+    // metadata and answers 404
+    IntrospectionClients: TRawUtf8DynArray;
   end;
 
   TOAuth2Server = class;
@@ -556,10 +561,16 @@ type
   /// event notified when a grant is revoked
   TOnOAuth2GrantRevoked = procedure(const GrantId: RawUtf8) of object;
 
+  /// event of TOAuth2Server.OnIntrospectAudience: may the introspection client
+  // CallerId see the tokens whose audience (RFC 8707 resource) is Audience?
+  TOnOAuth2IntrospectAudience = function(const CallerId,
+    Audience: RawUtf8): boolean of object;
+
   /// OAuth 2.1 authorization server
   // - endpoints: RFC 8414 metadata, authorize (code flow with PKCE S256 only),
   // token (authorization_code, refresh_token, optional client_credentials),
-  // RFC 7009 revoke and optional RFC 7591 register
+  // RFC 7009 revoke, optional RFC 7662 introspect and optional RFC 7591
+  // register
   // - transport agnostic: Process() takes a TOAuth2ServerRequest, Request()
   // is the glue for any mORMot 2 HTTP server
   // - thread-safe: its settings are read-only once created, the store is
@@ -572,9 +583,11 @@ type
     fClock: TOnOAuth2Clock;
     fOnAuthorize: TOnOAuth2Authorize;
     fOnGrantRevoked: TOnOAuth2GrantRevoked;
+    fOnIntrospectAudience: TOnOAuth2IntrospectAudience;
     fLog: TSynLogClass;
     fIssuer: RawUtf8;
-    fAuthorizePath, fTokenPath, fRevokePath, fRegisterPath: RawUtf8;
+    fAuthorizePath, fTokenPath, fRevokePath, fRegisterPath,
+      fIntrospectPath: RawUtf8;
     fMetadataPaths: TRawUtf8DynArray;
     fMetadata: RawUtf8;
     fNextPurge: TUnixTime;
@@ -613,6 +626,11 @@ type
     function TokenFromClient(const Client: TOAuth2ClientInfo;
       const Scope, Resource: RawUtf8;
       out Token: TOAuth2TokenResponse; out Description: RawUtf8): TOAuth2Error;
+    function IntrospectAllowed(const CallerId, Audience: RawUtf8): boolean;
+    function IntrospectAccess(const CallerId, Token: RawUtf8;
+      Now: TUnixTime): RawUtf8;
+    function IntrospectRefresh(const CallerId, Token: RawUtf8;
+      Now: TUnixTime): RawUtf8;
   public
     /// initialize the server
     // - aJwt signs the access tokens and is owned by the server: create it
@@ -660,6 +678,17 @@ type
     /// the RFC 7009 revocation endpoint (POST)
     // - a refresh token or an access token revokes its whole grant
     procedure RevokeEndpoint(const aRequest: TOAuth2ServerRequest;
+      out aResponse: TOAuth2ServerResponse);
+    /// the RFC 7662 introspection endpoint (POST), if Settings.
+    // IntrospectionClients is set
+    // - the caller authenticates as on the token endpoint, and must be a
+    // confidential client listed in Settings.IntrospectionClients
+    // - an active access token answers "token_type":"Bearer", an active
+    // refresh token has no "token_type"; any other token answers
+    // {"active":false} only, whatever the reason
+    // - RFC 7662 4: a token for a resource the caller may not see, as
+    // decided by OnIntrospectAudience, is answered as inactive
+    procedure IntrospectEndpoint(const aRequest: TOAuth2ServerRequest;
       out aResponse: TOAuth2ServerResponse);
     /// the RFC 7591 dynamic client registration endpoint (POST)
     procedure RegisterEndpoint(const aRequest: TOAuth2ServerRequest;
@@ -723,6 +752,8 @@ type
       read fRevokePath;
     property RegisterPath: RawUtf8
       read fRegisterPath;
+    property IntrospectPath: RawUtf8
+      read fIntrospectPath;
     /// the paths of the RFC 8414 metadata document
     property MetadataPaths: TRawUtf8DynArray
       read fMetadataPaths;
@@ -738,6 +769,13 @@ type
     // RevokeGrant), e.g. TOAuth2ResourceServer.GrantRevoked
     property OnGrantRevoked: TOnOAuth2GrantRevoked
       read fOnGrantRevoked write fOnGrantRevoked;
+    /// decide which audiences each client of Settings.IntrospectionClients
+    // may introspect, e.g. only the resource served by that client
+    // - nil (default) lets every introspection client see the tokens of all
+    // Settings.Resources: assign it as soon as these clients serve different
+    // resources (RFC 7662 4)
+    property OnIntrospectAudience: TOnOAuth2IntrospectAudience
+      read fOnIntrospectAudience write fOnIntrospectAudience;
     /// the log class - TSynLog by default
     property Log: TSynLogClass
       read fLog write fLog;
@@ -785,7 +823,8 @@ type
     opState,
     opCodeChallenge,
     opCodeChallengeMethod,
-    opToken);
+    opToken,
+    opTokenTypeHint);
   TOAuth2Params = array[TOAuth2Param] of RawUtf8;
   TOAuth2ParamSet = set of TOAuth2Param;
 
@@ -804,7 +843,8 @@ const
     'state',
     'code_challenge',
     'code_challenge_method',
-    'token');
+    'token',
+    'token_type_hint');
 
 // decode the known parameters of a form or query in one pass
 // - RFC 6749 3.1/3.2: a parameter sent twice is reported in Duplicated
@@ -1037,6 +1077,36 @@ begin
   result := true;
 end;
 
+// the RFC 7662 2.2 response of an active token, without its void members
+function IntrospectionJson(const Scopes: TRawUtf8DynArray; const ClientId,
+  Subject, Audience, Issuer, TokenType, Jti: RawUtf8;
+  ExpiresAt, IssuedAt: TUnixTime): RawUtf8;
+var
+  doc: TDocVariantData;
+
+  procedure Add(const Name, Value: RawUtf8);
+  begin
+    if Value <> '' then
+      doc.AddValue(Name, RawUtf8ToVariant(Value));
+  end;
+
+begin
+  doc.InitFast;
+  doc.AddValue('active', true);
+  Add('scope', OAuth2ScopeJoin(Scopes));
+  Add('client_id', ClientId);
+  Add('sub', Subject);
+  Add('aud', Audience);
+  Add('iss', Issuer);
+  if ExpiresAt > 0 then
+    doc.AddValue('exp', ExpiresAt);
+  if IssuedAt > 0 then
+    doc.AddValue('iat', IssuedAt);
+  Add('token_type', TokenType);
+  Add('jti', Jti);
+  result := doc.ToJson;
+end;
+
 
 { ************ Transport-agnostic requests and responses }
 
@@ -1115,6 +1185,16 @@ procedure ErrorResponse(out Response: TOAuth2ServerResponse;
 begin
   OAuth2JsonResponse(Response, OAUTH2_ERROR_STATUS[Error],
     OAuth2ErrorJson(Error, Description), ExtraHeaders);
+end;
+
+// RFC 6749 5.2: a 401, with a challenge if the client used HTTP Basic
+procedure InvalidClient(out Response: TOAuth2ServerResponse; Basic: boolean);
+begin
+  if Basic then
+    ErrorResponse(Response, oeInvalidClient, 'client authentication failed',
+      'WWW-Authenticate: Basic realm="oauth2"')
+  else
+    ErrorResponse(Response, oeInvalidClient, 'client authentication failed');
 end;
 
 procedure NotAllowed(out Response: TOAuth2ServerResponse;
@@ -1560,6 +1640,7 @@ begin
   result.RedirectAllowlist := nil;
   result.DynamicClientIdleSeconds := 30 * SecsPerDay;
   result.ClientCredentials := false;
+  result.IntrospectionClients := nil;
 end;
 
 // a deep copy: dynamic arrays are shared by reference on assignment
@@ -1571,6 +1652,7 @@ begin
   Dest.ScopesSupported := copy(Source.ScopesSupported);
   Dest.DefaultScopes := copy(Source.DefaultScopes);
   Dest.RedirectAllowlist := copy(Source.RedirectAllowlist);
+  Dest.IntrospectionClients := copy(Source.IntrospectionClients);
 end;
 
 function OAuth2JwtHS256(const Secret: RawUtf8): TJwtAbstract;
@@ -1625,6 +1707,7 @@ begin
   fTokenPath := path + fSettings.BasePath + '/token';
   fRevokePath := path + fSettings.BasePath + '/revoke';
   fRegisterPath := path + fSettings.BasePath + '/register';
+  fIntrospectPath := path + fSettings.BasePath + '/introspect';
   OAuth2WellKnownPaths(path, fMetadataPaths, openid);
   // the resources, and the path-inserted metadata forms of their paths
   for i := 0 to high(fSettings.Resources) do
@@ -1647,6 +1730,11 @@ begin
     if OAuth2RedirectEntryError(fSettings.RedirectAllowlist[i]) <> '' then
       Invalid('invalid RedirectAllowlist entry ' +
         fSettings.RedirectAllowlist[i]);
+  for i := 0 to high(fSettings.IntrospectionClients) do
+    if (fSettings.IntrospectionClients[i] = '') or
+       (length(fSettings.IntrospectionClients[i]) > OAUTH2_CLIENT_ID_MAX) or
+       HasControlChar(fSettings.IntrospectionClients[i]) then
+      Invalid('invalid IntrospectionClients entry');
   if fSettings.AccessTokenSeconds <= 0 then
     fSettings.AccessTokenSeconds := 3600;
   if fSettings.RefreshTokenSeconds <= 0 then
@@ -1714,6 +1802,15 @@ begin
   doc.AddValue('token_endpoint_auth_methods_supported', ScopesJson(methods));
   doc.AddValue('revocation_endpoint_auth_methods_supported',
     ScopesJson(methods));
+  if fSettings.IntrospectionClients <> nil then
+  begin
+    // RFC 7662 2.1: only confidential clients may introspect
+    doc.AddValue('introspection_endpoint',
+      RawUtf8ToVariant(fIssuer + fSettings.BasePath + '/introspect'));
+    doc.AddValue('introspection_endpoint_auth_methods_supported',
+      _ArrFast([OAUTH2_AUTH_METHOD_TEXT[oamSecretBasic],
+                OAUTH2_AUTH_METHOD_TEXT[oamSecretPost]]));
+  end;
   doc.AddValue('code_challenge_methods_supported',
     _ArrFast([OAUTH2_PKCE_S256]));
   if fSettings.ScopesSupported <> nil then
@@ -1791,6 +1888,9 @@ begin
     else if fSettings.DynamicRegistration and
             (aRequest.Path = fRegisterPath) then
       RegisterEndpoint(aRequest, aResponse)
+    else if (fSettings.IntrospectionClients <> nil) and
+            (aRequest.Path = fIntrospectPath) then
+      IntrospectEndpoint(aRequest, aResponse)
     else if FindRawUtf8(fMetadataPaths, aRequest.Path) >= 0 then
       MetadataEndpoint(aRequest, aResponse)
     else
@@ -2445,11 +2545,7 @@ begin
   if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
      client, basic) then
   begin
-    if basic then
-      ErrorResponse(aResponse, oeInvalidClient,
-        'client authentication failed', 'WWW-Authenticate: Basic realm="oauth2"')
-    else
-      ErrorResponse(aResponse, oeInvalidClient, 'client authentication failed');
+    InvalidClient(aResponse, basic);
     exit;
   end;
   if not (grant in client.GrantTypes) then
@@ -2510,11 +2606,7 @@ begin
   if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
      client, basic) then
   begin
-    if basic then
-      ErrorResponse(aResponse, oeInvalidClient,
-        'client authentication failed', 'WWW-Authenticate: Basic realm="oauth2"')
-    else
-      ErrorResponse(aResponse, oeInvalidClient, 'client authentication failed');
+    InvalidClient(aResponse, basic);
     exit;
   end;
   if p[opToken] = '' then
@@ -2535,6 +2627,118 @@ begin
   // RFC 7009 2.2: 200 whatever the token
   OAuth2JsonResponse(aResponse, HTTP_SUCCESS, '');
   aResponse.ContentType := '';
+end;
+
+function TOAuth2Server.IntrospectAllowed(const CallerId,
+  Audience: RawUtf8): boolean;
+begin
+  result := not Assigned(fOnIntrospectAudience) or
+            fOnIntrospectAudience(CallerId, Audience);
+end;
+
+function TOAuth2Server.IntrospectAccess(const CallerId, Token: RawUtf8;
+  Now: TUnixTime): RawUtf8;
+var
+  access: TOAuth2AccessToken;
+begin
+  // signature, "iss", "exp", then a grant neither revoked nor expired
+  if DecodeAccessToken(fJwt, Token, fIssuer, Now, access) and
+     GrantActive(access.GrantId) and
+     IntrospectAllowed(CallerId, access.Audience) then
+    result := IntrospectionJson(access.Scopes, access.ClientId,
+      access.Subject, access.Audience, access.Issuer, 'Bearer', access.Jti,
+      access.ExpiresAt, access.IssuedAt)
+  else
+    result := '';
+end;
+
+function TOAuth2Server.IntrospectRefresh(const CallerId, Token: RawUtf8;
+  Now: TUnixTime): RawUtf8;
+var
+  t: TOAuth2RefreshToken;
+  g: TOAuth2Grant;
+begin
+  // unused, unexpired, of a grant neither revoked nor expired
+  result := '';
+  if not fStore.GetRefreshToken(OAuth2TokenHash(Token), t) or
+     (t.UsedAt <> 0) or
+     (Now >= t.ExpiresAt) or
+     not fStore.GetGrant(t.GrantId, g) or
+     g.Revoked or
+     (Now >= g.ExpiresAt) or
+     not IntrospectAllowed(CallerId, g.Resource) then
+    exit;
+  if t.ExpiresAt > g.ExpiresAt then
+    t.ExpiresAt := g.ExpiresAt;
+  // RFC 7662 2.2: "token_type" is a RFC 6749 5.1 access token type
+  result := IntrospectionJson(g.Scopes, g.ClientId, g.Subject, g.Resource,
+    fIssuer, '', '', t.ExpiresAt, 0);
+end;
+
+procedure TOAuth2Server.IntrospectEndpoint(const aRequest: TOAuth2ServerRequest;
+  out aResponse: TOAuth2ServerResponse);
+var
+  p: TOAuth2Params;
+  dup: TOAuth2ParamSet;
+  client: TOAuth2ClientInfo;
+  basic: boolean;
+  json: RawUtf8;
+  now: TUnixTime;
+begin
+  if aRequest.Method <> 'POST' then
+  begin
+    NotAllowed(aResponse, 'POST');
+    exit;
+  end;
+  if not IsForm(aRequest) then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest,
+      'the body must be application/x-www-form-urlencoded');
+    exit;
+  end;
+  ParseParams(aRequest.Body, p, dup);
+  if dup <> [] then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest, 'a parameter is repeated');
+    exit;
+  end;
+  // RFC 7662 2.1: the caller authenticates - a public client can not
+  if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
+     client, basic) or
+     (client.AuthMethod = oamNone) then
+  begin
+    InvalidClient(aResponse, basic);
+    exit;
+  end;
+  if FindRawUtf8(fSettings.IntrospectionClients, client.ClientId) < 0 then
+  begin
+    OAuth2JsonResponse(aResponse, HTTP_FORBIDDEN, OAuth2ErrorJson(
+      oeUnauthorizedClient, 'the client is not allowed to introspect'));
+    exit;
+  end;
+  if p[opToken] = '' then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest, 'token is required');
+    exit;
+  end;
+  // RFC 7662 2.1: the hint only chooses which kind is looked up first
+  now := GetNow;
+  if p[opTokenTypeHint] = 'refresh_token' then
+  begin
+    json := IntrospectRefresh(client.ClientId, p[opToken], now);
+    if json = '' then
+      json := IntrospectAccess(client.ClientId, p[opToken], now);
+  end
+  else
+  begin
+    json := IntrospectAccess(client.ClientId, p[opToken], now);
+    if json = '' then
+      json := IntrospectRefresh(client.ClientId, p[opToken], now);
+  end;
+  // RFC 7662 2.2: never tell why a token is not active
+  if json = '' then
+    json := '{"active":false}';
+  OAuth2JsonResponse(aResponse, HTTP_SUCCESS, json);
 end;
 
 procedure TOAuth2Server.RegisterEndpoint(const aRequest: TOAuth2ServerRequest;
