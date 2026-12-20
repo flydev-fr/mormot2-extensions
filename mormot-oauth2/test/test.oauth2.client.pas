@@ -889,9 +889,9 @@ var
   t: TOAuth2TokenResponse;
   query: RawUtf8;
 begin
-  receiver := TOAuth2LoopbackReceiver.Create;
+  receiver := TOAuth2LoopbackReceiver.Create('18082'); // fixed loopback port
   try
-    Check(receiver.Port <> '0');
+    CheckEqual(receiver.Port, '18082');
     Check(receiver.Port <> '');
     CheckEqual(receiver.RedirectUri,
       'http://127.0.0.1:' + receiver.Port + '/callback');
@@ -958,7 +958,7 @@ var
   root, response: RawUtf8;
   doc: TDocVariantData;
 begin
-  server := THttpServer.Create('127.0.0.1:0', nil, nil, 'test', 2, 0);
+  server := THttpServer.Create('127.0.0.1:18081', nil, nil, 'test', 2, 0);
   try
     server.OnRequest := OnServerRequest;
     server.WaitStarted(10);

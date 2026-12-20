@@ -23,6 +23,8 @@ uses
 const
   /// how long the user has to authorize in the browser
   WAIT_MS = 5 * 60 * 1000;
+  /// fixed loopback port of the redirection: the same firewall rule each run
+  REDIRECT_PORT = '18090';
 
 /// a token shortened for display: never print a whole token
 function Masked(const Token: RawUtf8): RawUtf8;
@@ -107,7 +109,7 @@ begin
     ConsoleWrite('  authorization: %', [client.Config.AuthorizationEndpoint]);
     ConsoleWrite('  token:         %', [client.Config.TokenEndpoint]);
     // 2. the loopback redirection receiver (RFC 8252 7.3)
-    receiver := TOAuth2LoopbackReceiver.Create;
+    receiver := TOAuth2LoopbackReceiver.Create(REDIRECT_PORT);
     try
       ConsoleWrite('Listening on %', [receiver.RedirectUri], ccLightCyan);
       // 3. dynamic registration (RFC 7591) when no client_id was given
