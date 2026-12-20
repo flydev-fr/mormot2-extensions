@@ -91,9 +91,9 @@ begin
   Check(OAuth2PkceVerifierValid(v));
   Check(OAuth2PkceVerify(v, OAuth2PkceChallenge(v)));
   Check(not OAuth2PkceVerifierValid('short'));
-  Check(not OAuth2PkceVerifierValid(StringOfChar('a', 129)));
-  Check(OAuth2PkceVerifierValid(StringOfChar('a', 128)));
-  Check(not OAuth2PkceVerifierValid(StringOfChar('a', 42) + '+'));
+  Check(not OAuth2PkceVerifierValid(RawUtf8(StringOfChar('a', 129))));
+  Check(OAuth2PkceVerifierValid(RawUtf8(StringOfChar('a', 128))));
+  Check(not OAuth2PkceVerifierValid(RawUtf8(StringOfChar('a', 42)) + '+'));
 end;
 
 procedure TTestOAuth2Core.RandomTokens;

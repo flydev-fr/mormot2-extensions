@@ -9,19 +9,961 @@ interface
 uses
   sysutils,
   mormot.core.base,
-  mormot.core.test;
+  mormot.core.os,
+  mormot.core.unicode,
+  mormot.core.text,
+  mormot.core.buffers,
+  mormot.core.json,
+  mormot.core.variants,
+  mormot.core.test,
+  mormot.crypt.jwt,
+  mormot.net.http,
+  mormot.net.server,
+  mormot.net.client,
+  mormot.ext.oauth2,
+  mormot.ext.oauth2.server;
 
 type
   TTestOAuth2Server = class(TSynTestCase)
+  protected
+    fServer: TOAuth2Server;
+    fResource: TOAuth2ResourceServer;
+    fNow: TUnixTime;
+    fPending: TOAuth2PendingAuthorization;
+    function Clock: TUnixTime;
+    procedure OnAuthorize(Sender: TOAuth2Server;
+      const Pending: TOAuth2PendingAuthorization;
+      const Request: TOAuth2ServerRequest;
+      var Response: TOAuth2ServerResponse);
+    function OnHttp(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure NewServer(aGrace: integer = 0; aDynamic: boolean = true;
+      aAccessSeconds: integer = 3600);
+    function Call(const Method, Url: RawUtf8; const Body: RawUtf8 = '';
+      const ContentType: RawUtf8 = '';
+      const Headers: RawUtf8 = ''): TOAuth2ServerResponse;
+    function PostForm(const Url, Form: RawUtf8;
+      const Headers: RawUtf8 = ''): TOAuth2ServerResponse;
+    function Authorize(const ClientId, Redirect, Verifier: RawUtf8;
+      const Extra: RawUtf8 = ''): TOAuth2ServerResponse;
+    function NewCode(const ClientId, Redirect, Verifier: RawUtf8;
+      const Scope: RawUtf8 = ''): RawUtf8;
+    function Exchange(const ClientId, Code, Redirect, Verifier: RawUtf8;
+      out Token: TOAuth2TokenResponse; const Headers: RawUtf8 = '';
+      const Extra: RawUtf8 = ''): integer;
+    function NewTokens(const ClientId: RawUtf8;
+      out Token: TOAuth2TokenResponse; const Scope: RawUtf8 = '';
+      const Headers: RawUtf8 = ''): boolean;
+    function Refresh(const ClientId, RefreshToken: RawUtf8;
+      out Token: TOAuth2TokenResponse; const Headers: RawUtf8 = '';
+      const Extra: RawUtf8 = ''): integer;
+    function Bearer(const AccessToken: RawUtf8;
+      const Scopes: array of RawUtf8): TOAuth2Error;
+  public
+    destructor Destroy; override;
   published
-    procedure Placeholder;
+    procedure Metadata;
+    procedure AuthorizeValidation;
+    procedure ApproveAndDeny;
+    procedure CodeExchange;
+    procedure RefreshRotation;
+    procedure ClientAuthentication;
+    procedure ClientCredentials;
+    procedure Revocation;
+    procedure DynamicRegistration;
+    procedure BearerVerification;
+    procedure PurgeExpired;
+    procedure HttpRoundTrip;
   end;
 
 implementation
 
-procedure TTestOAuth2Server.Placeholder;
+const
+  ISSUER = 'https://as.example.com';
+  MCP = 'https://api.example.com/mcp';
+  OTHER = 'https://other.example.com';
+  APP_CB = 'https://app.example.com/cb';
+  LOOP_CB = 'http://localhost/callback';
+  VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+  BASIC_APP = 'Authorization: Basic YmFzaWMtYXBwOmJhc2ljLXNlY3JldA=='; // basic-app:basic-secret
+  FORM_TYPE = 'application/x-www-form-urlencoded';
+
+function QueryParam(const Url, Name: RawUtf8): RawUtf8;
 begin
-  Check(true);
+  result := OAuth2FormValue(copy(Url, PosExChar('?', Url) + 1, maxInt), Name);
+end;
+
+function Location(const Response: TOAuth2ServerResponse): RawUtf8;
+begin
+  result := '';
+  FindNameValue(Response.Headers, 'LOCATION:', result);
+end;
+
+function JsonU(const Json, Name: RawUtf8): RawUtf8;
+var
+  v: variant;
+begin
+  v := _JsonFast(Json);
+  result := _Safe(v)^.U[Name];
+end;
+
+
+{ TTestOAuth2Server }
+
+destructor TTestOAuth2Server.Destroy;
+begin
+  fResource.Free;
+  fServer.Free;
+  inherited Destroy;
+end;
+
+function TTestOAuth2Server.Clock: TUnixTime;
+begin
+  result := fNow;
+end;
+
+procedure TTestOAuth2Server.OnAuthorize(Sender: TOAuth2Server;
+  const Pending: TOAuth2PendingAuthorization;
+  const Request: TOAuth2ServerRequest; var Response: TOAuth2ServerResponse);
+begin
+  fPending := Pending;
+  Response.Status := HTTP_SUCCESS;
+  Response.ContentType := 'text/html';
+  Response.Body := 'login page';
+end;
+
+function TTestOAuth2Server.OnHttp(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  token: TOAuth2AccessToken;
+begin
+  result := fServer.Request(Ctxt);
+  if result <> HTTP_NOTFOUND then
+    exit;
+  result := fResource.Request(Ctxt);
+  if (result <> HTTP_NOTFOUND) or
+     (Ctxt.Url <> '/api/me') then
+    exit;
+  result := fResource.VerifyRequest(Ctxt, ['read'], token);
+  if result <> HTTP_SUCCESS then
+    exit;
+  Ctxt.OutContent := JsonEncode(['sub', token.Subject,
+    'client_id', token.ClientId]);
+  Ctxt.OutContentType := JSON_CONTENT_TYPE;
+end;
+
+procedure TTestOAuth2Server.NewServer(aGrace: integer; aDynamic: boolean;
+  aAccessSeconds: integer);
+var
+  s: TOAuth2ServerSettings;
+begin
+  FreeAndNil(fResource);
+  FreeAndNil(fServer);
+  fNow := UnixTimeUtc;
+  s := OAuth2ServerSettings(ISSUER + '/');
+  s.Resources := TRawUtf8DynArrayFrom([MCP, OTHER]);
+  s.ScopesSupported := TRawUtf8DynArrayFrom(['read', 'write', 'admin']);
+  s.DefaultScopes := TRawUtf8DynArrayFrom(['read']);
+  s.DynamicRegistration := aDynamic;
+  s.RedirectAllowlist := TRawUtf8DynArrayFrom([LOOP_CB,
+    'https://chat.example.com/oauth/*']);
+  s.ClientCredentials := true;
+  s.RefreshReuseGraceSeconds := aGrace;
+  s.AccessTokenSeconds := aAccessSeconds;
+  if aAccessSeconds > 3600 then
+    s.RefreshTokenSeconds := 3600;
+  fServer := TOAuth2Server.Create(s,
+    OAuth2JwtHS256('a test secret of at least 32 bytes long'));
+  fServer.Clock := Clock;
+  fServer.OnAuthorize := OnAuthorize;
+  fServer.AddClient('public-app', '', oamNone,
+    [ogtAuthorizationCode, ogtRefreshToken], [LOOP_CB, APP_CB], [],
+    'Public App');
+  fServer.AddClient('basic-app', 'basic-secret', oamSecretBasic,
+    [ogtAuthorizationCode, ogtRefreshToken, ogtClientCredentials], [APP_CB],
+    ['read', 'write'], 'Basic App');
+  fServer.AddClient('post-app', 'post-secret', oamSecretPost,
+    [ogtAuthorizationCode], [APP_CB], [], 'Post App');
+  fResource := fServer.NewResourceServer(MCP, ['read', 'write']);
+  fServer.OnGrantRevoked := fResource.GrantRevoked;
+end;
+
+function TTestOAuth2Server.Call(const Method, Url, Body, ContentType,
+  Headers: RawUtf8): TOAuth2ServerResponse;
+begin
+  Check(fServer.Process(OAuth2ServerRequest(Method, Url, Body, ContentType,
+    Headers), result), Utf8ToString(Url));
+end;
+
+function TTestOAuth2Server.PostForm(const Url, Form: RawUtf8;
+  const Headers: RawUtf8): TOAuth2ServerResponse;
+begin
+  result := Call('POST', Url, Form, FORM_TYPE, Headers);
+end;
+
+function TTestOAuth2Server.Authorize(const ClientId, Redirect,
+  Verifier, Extra: RawUtf8): TOAuth2ServerResponse;
+begin
+  fPending.Id := '';
+  result := Call('GET', '/oauth/authorize?' + OAuth2Form(['response_type',
+    'code', 'client_id', ClientId, 'redirect_uri', Redirect, 'code_challenge',
+    OAuth2PkceChallenge(Verifier), 'code_challenge_method', 'S256', 'state',
+    'xyz']) + Extra);
+end;
+
+function TTestOAuth2Server.NewCode(const ClientId, Redirect, Verifier,
+  Scope: RawUtf8): RawUtf8;
+var
+  r: TOAuth2ServerResponse;
+  url: RawUtf8;
+begin
+  result := '';
+  if Scope = '' then
+    r := Authorize(ClientId, Redirect, Verifier)
+  else
+    r := Authorize(ClientId, Redirect, Verifier, '&scope=' + UrlEncode(Scope));
+  if not CheckEqual(r.Status, HTTP_SUCCESS, 'authorize') then
+    exit;
+  url := fServer.ApproveAuthorization(fPending.Id, 'alice',
+    OAuth2ScopeJoin(fPending.Scopes));
+  Check(url <> '', 'approve');
+  result := QueryParam(url, 'code');
+end;
+
+function TTestOAuth2Server.Exchange(const ClientId, Code, Redirect,
+  Verifier: RawUtf8; out Token: TOAuth2TokenResponse;
+  const Headers, Extra: RawUtf8): integer;
+var
+  r: TOAuth2ServerResponse;
+  desc: RawUtf8;
+begin
+  r := PostForm('/oauth/token', OAuth2Form(['grant_type', 'authorization_code',
+    'client_id', ClientId, 'code', Code, 'redirect_uri', Redirect,
+    'code_verifier', Verifier]) + Extra, Headers);
+  result := r.Status;
+  if result = HTTP_SUCCESS then
+  begin
+    Check(OAuth2ParseTokenJson(r.Body, Token, desc) = oeNone);
+    Check(PosEx('Cache-Control: no-store', r.Headers) > 0);
+  end
+  else
+    Token.AccessToken := JsonU(r.Body, 'error');
+end;
+
+function TTestOAuth2Server.NewTokens(const ClientId: RawUtf8;
+  out Token: TOAuth2TokenResponse; const Scope, Headers: RawUtf8): boolean;
+var
+  code: RawUtf8;
+begin
+  code := NewCode(ClientId, APP_CB, VERIFIER, Scope);
+  result := CheckEqual(Exchange(ClientId, code, APP_CB, VERIFIER, Token,
+    Headers), HTTP_SUCCESS, 'exchange');
+end;
+
+function TTestOAuth2Server.Refresh(const ClientId, RefreshToken: RawUtf8;
+  out Token: TOAuth2TokenResponse; const Headers, Extra: RawUtf8): integer;
+var
+  r: TOAuth2ServerResponse;
+  desc: RawUtf8;
+begin
+  r := PostForm('/oauth/token', OAuth2Form(['grant_type', 'refresh_token',
+    'client_id', ClientId, 'refresh_token', RefreshToken]) + Extra, Headers);
+  result := r.Status;
+  if result = HTTP_SUCCESS then
+    Check(OAuth2ParseTokenJson(r.Body, Token, desc) = oeNone)
+  else
+    Token.AccessToken := JsonU(r.Body, 'error');
+end;
+
+function TTestOAuth2Server.Bearer(const AccessToken: RawUtf8;
+  const Scopes: array of RawUtf8): TOAuth2Error;
+var
+  t: TOAuth2AccessToken;
+begin
+  result := fResource.Verify('Bearer ' + AccessToken, Scopes, t);
+end;
+
+procedure TTestOAuth2Server.Metadata;
+var
+  s: TOAuth2ServerSettings;
+  srv: TOAuth2Server;
+  r: TOAuth2ServerResponse;
+  v: variant;
+  doc: PDocVariantData;
+begin
+  NewServer;
+  CheckEqual(fServer.Issuer, ISSUER);
+  r := Call('GET', OAUTH2_WELL_KNOWN_AS);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  v := _JsonFast(r.Body);
+  doc := _Safe(v);
+  CheckEqual(doc^.U['issuer'], ISSUER);
+  CheckEqual(doc^.U['authorization_endpoint'], ISSUER + '/oauth/authorize');
+  CheckEqual(doc^.U['token_endpoint'], ISSUER + '/oauth/token');
+  CheckEqual(doc^.U['revocation_endpoint'], ISSUER + '/oauth/revoke');
+  CheckEqual(doc^.U['registration_endpoint'], ISSUER + '/oauth/register');
+  CheckEqual(doc^.A['code_challenge_methods_supported']^.ToJson, '["S256"]');
+  CheckEqual(doc^.A['response_types_supported']^.ToJson, '["code"]');
+  CheckEqual(doc^.A['grant_types_supported']^.ToJson,
+    '["authorization_code","refresh_token","client_credentials"]');
+  CheckEqual(doc^.A['scopes_supported']^.ToJson, '["read","write","admin"]');
+  Check(doc^.B['authorization_response_iss_parameter_supported']);
+  // RFC 8414 3.1 path-inserted form of the /mcp resource
+  r := Call('GET', OAUTH2_WELL_KNOWN_AS + '/mcp');
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(r.Body, fServer.Metadata);
+  r := Call('POST', OAUTH2_WELL_KNOWN_AS, '{}', JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_NOTALLOWED);
+  Check(not fServer.Process(OAuth2ServerRequest('GET', '/nope'), r));
+  Check(not fServer.Process(OAuth2ServerRequest('GET',
+    OAUTH2_WELL_KNOWN_OPENID), r), 'no OpenID provider');
+  // RFC 9728 protected resource metadata
+  CheckEqual(fResource.MetadataPath, OAUTH2_WELL_KNOWN_RESOURCE + '/mcp');
+  CheckEqual(fResource.MetadataUrl,
+    'https://api.example.com' + OAUTH2_WELL_KNOWN_RESOURCE + '/mcp');
+  CheckEqual(fResource.Metadata, '{"resource":"' + MCP + '",' +
+    '"authorization_servers":["' + ISSUER + '"],' +
+    '"scopes_supported":["read","write"],"bearer_methods_supported":["header"]}');
+  // no registration_endpoint when disabled
+  NewServer(0, false);
+  Check(PosEx('registration_endpoint', fServer.Metadata) = 0);
+  // the server keeps its own copy of the settings arrays
+  s := fServer.Settings;
+  s.ScopesSupported[0] := 'changed';
+  CheckEqual(fServer.Settings.ScopesSupported[0], 'read');
+  s := OAuth2ServerSettings(ISSUER);
+  s.ScopesSupported := TRawUtf8DynArrayFrom(['read']);
+  srv := TOAuth2Server.Create(s, OAuth2JwtHS256);
+  try
+    s.ScopesSupported[0] := 'changed';
+    CheckEqual(srv.Settings.ScopesSupported[0], 'read');
+  finally
+    srv.Free;
+  end;
+end;
+
+procedure TTestOAuth2Server.AuthorizeValidation;
+var
+  r: TOAuth2ServerResponse;
+  loc: RawUtf8;
+begin
+  NewServer;
+  // never redirected: unknown client, duplicated client_id, bad redirect URI
+  r := Authorize('unknown', APP_CB, VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  CheckEqual(Location(r), '');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&client_id=public-app');
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  r := Authorize('public-app', 'https://evil.example.com/cb', VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  CheckEqual(Location(r), '');
+  r := Authorize('public-app', APP_CB + 'x', VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  r := Authorize('public-app', '', VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  r := Authorize('public-app', 'http://127.0.0.1:51234/callback', VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST, 'another loopback host');
+  r := Authorize('post-app', LOOP_CB, VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST, 'not registered for this client');
+  // RFC 8252 7.3: any port of a loopback redirect URI registered without port
+  r := Authorize('public-app', 'http://localhost:51234/callback', VERIFIER);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(r.Body, 'login page');
+  CheckEqual(fPending.RedirectUri, 'http://localhost:51234/callback');
+  CheckEqual(fPending.State, 'xyz');
+  CheckEqual(fPending.ClientName, 'Public App');
+  CheckEqual(fPending.Resource, MCP, 'default resource');
+  CheckEqual(OAuth2ScopeJoin(fPending.Scopes), 'read', 'default scopes');
+  CheckEqual(fPending.CodeChallenge, OAuth2PkceChallenge(VERIFIER));
+  Check(length(fPending.Id) >= 43);
+  // redirected errors, with state and RFC 9207 iss
+  r := Call('GET', '/oauth/authorize?' + OAuth2Form(['response_type', 'code',
+    'client_id', 'public-app', 'redirect_uri', APP_CB, 'state', 'xyz']));
+  CheckEqual(r.Status, HTTP_FOUND);
+  loc := Location(r);
+  Check(IdemPChar(pointer(loc), 'HTTPS://APP.EXAMPLE.COM/CB?'));
+  CheckEqual(QueryParam(loc, 'error'), 'invalid_request', 'no PKCE');
+  CheckEqual(QueryParam(loc, 'state'), 'xyz');
+  CheckEqual(QueryParam(loc, 'iss'), ISSUER);
+  Check(PosEx('Cache-Control: no-store', r.Headers) > 0);
+  r := Call('GET', '/oauth/authorize?' + OAuth2Form(['response_type', 'code',
+    'client_id', 'public-app', 'redirect_uri', APP_CB, 'code_challenge',
+    VERIFIER, 'code_challenge_method', 'plain']));
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_request', 'plain');
+  CheckEqual(QueryParam(Location(r), 'state'), '');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&state=again');
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_request', 'dup state');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&code_challenge=x');
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_request', 'dup pkce');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&resource=' +
+    UrlEncode('https://evil.example.com'));
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_target');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&resource=' +
+    UrlEncode(MCP) + '&resource=' + UrlEncode(OTHER));
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_target', 'two');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&resource=' +
+    UrlEncode(OTHER));
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(fPending.Resource, OTHER);
+  r := Authorize('public-app', APP_CB, VERIFIER, '&scope=delete');
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_scope');
+  r := Authorize('basic-app', APP_CB, VERIFIER, '&scope=read+admin');
+  CheckEqual(QueryParam(Location(r), 'error'), 'invalid_scope', 'client');
+  r := Authorize('public-app', APP_CB, VERIFIER, '&scope=read+write');
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(OAuth2ScopeJoin(fPending.Scopes), 'read write');
+  r := Call('GET', '/oauth/authorize?' + OAuth2Form(['response_type', 'token',
+    'client_id', 'public-app', 'redirect_uri', APP_CB]));
+  CheckEqual(QueryParam(Location(r), 'error'), 'unsupported_response_type');
+  // POST form, other methods
+  r := Call('POST', '/oauth/authorize', OAuth2Form(['response_type', 'code',
+    'client_id', 'post-app', 'redirect_uri', APP_CB, 'code_challenge',
+    OAuth2PkceChallenge(VERIFIER), 'code_challenge_method', 'S256']), FORM_TYPE);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(fPending.ClientId, 'post-app');
+  r := Call('PUT', '/oauth/authorize');
+  CheckEqual(r.Status, HTTP_NOTALLOWED);
+  // no OnAuthorize: an error for the client
+  fServer.OnAuthorize := nil;
+  r := Authorize('public-app', APP_CB, VERIFIER);
+  CheckEqual(QueryParam(Location(r), 'error'), 'server_error');
+end;
+
+procedure TTestOAuth2Server.ApproveAndDeny;
+var
+  r: TOAuth2ServerResponse;
+  p: TOAuth2PendingAuthorization;
+  id, url: RawUtf8;
+begin
+  NewServer;
+  r := Authorize('public-app', APP_CB, VERIFIER, '&scope=read+write');
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  id := fPending.Id;
+  Check(fServer.GetPendingAuthorization(id, p));
+  CheckEqual(p.ClientId, 'public-app');
+  CheckEqual(fServer.ApproveAuthorization(id, 'alice', 'admin'), '',
+    'not requested');
+  CheckEqual(fServer.ApproveAuthorization(id, 'alice', ''), '', 'no scope');
+  CheckEqual(fServer.ApproveAuthorization(id, '', 'read'), '', 'no subject');
+  CheckEqual(fServer.ApproveAuthorization('nope', 'alice', 'read'), '');
+  url := fServer.ApproveAuthorization(id, 'alice', 'read');
+  Check(IdemPChar(pointer(url), 'HTTPS://APP.EXAMPLE.COM/CB?CODE='));
+  Check(length(QueryParam(url, 'code')) >= 43);
+  CheckEqual(QueryParam(url, 'state'), 'xyz');
+  CheckEqual(QueryParam(url, 'iss'), ISSUER);
+  CheckEqual(fServer.ApproveAuthorization(id, 'alice', 'read'), '', 'once');
+  Check(not fServer.GetPendingAuthorization(id, p));
+  CheckEqual(fServer.DenyAuthorization(id), '', 'already answered');
+  // deny
+  Authorize('public-app', APP_CB, VERIFIER);
+  id := fPending.Id;
+  url := fServer.DenyAuthorization(id);
+  CheckEqual(QueryParam(url, 'error'), 'access_denied');
+  CheckEqual(QueryParam(url, 'state'), 'xyz');
+  CheckEqual(QueryParam(url, 'iss'), ISSUER);
+  CheckEqual(fServer.DenyAuthorization(id), '');
+  CheckEqual(fServer.ApproveAuthorization(id, 'alice', 'read'), '');
+  // expired
+  Authorize('public-app', APP_CB, VERIFIER);
+  inc(fNow, 601);
+  Check(not fServer.GetPendingAuthorization(fPending.Id, p));
+  CheckEqual(fServer.ApproveAuthorization(fPending.Id, 'alice', 'read'), '');
+end;
+
+procedure TTestOAuth2Server.CodeExchange;
+var
+  code, loopcb: RawUtf8;
+  t, t2: TOAuth2TokenResponse;
+  access: TOAuth2AccessToken;
+  r: TOAuth2ServerResponse;
+begin
+  NewServer;
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('public-app', code, APP_CB, OAuth2PkceVerifier, t),
+    HTTP_BADREQUEST, 'wrong verifier');
+  CheckEqual(t.AccessToken, 'invalid_grant');
+  CheckEqual(Exchange('public-app', code, APP_CB, 'short', t),
+    HTTP_BADREQUEST, 'invalid verifier');
+  CheckEqual(Exchange('public-app', code, LOOP_CB, VERIFIER, t),
+    HTTP_BADREQUEST, 'other redirect uri');
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t, '',
+    '&resource=' + UrlEncode(OTHER)), HTTP_BADREQUEST, 'other resource');
+  CheckEqual(t.AccessToken, 'invalid_target');
+  CheckEqual(Exchange('public-app', code, APP_CB, '', t),
+    HTTP_BADREQUEST, 'no verifier');
+  CheckEqual(t.AccessToken, 'invalid_request');
+  // success: the code was not burnt by the failed attempts
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t, '',
+    '&resource=' + UrlEncode(MCP)), HTTP_SUCCESS);
+  CheckEqual(t.TokenType, 'Bearer');
+  CheckEqual(t.ExpiresIn, 3600);
+  CheckEqual(t.Scope, 'read');
+  Check(t.RefreshToken <> '');
+  CheckEqual(ord(fResource.Verify('Bearer ' + t.AccessToken, ['read'],
+    access)), ord(oeNone));
+  CheckEqual(access.Issuer, ISSUER);
+  CheckEqual(access.Subject, 'alice');
+  CheckEqual(access.ClientId, 'public-app');
+  CheckEqual(access.Audience, MCP);
+  Check(access.GrantId <> '');
+  Check(access.Jti <> '');
+  CheckEqual(access.ExpiresAt - access.IssuedAt, 3600);
+  Check(fServer.GrantActive(access.GrantId));
+  // a replayed code revokes what it gave
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t2),
+    HTTP_BADREQUEST, 'replay');
+  CheckEqual(t2.AccessToken, 'invalid_grant');
+  Check(not fServer.GrantActive(access.GrantId));
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeInvalidToken));
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_BADREQUEST);
+  // a code is bound to its client
+  code := NewCode('post-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t),
+    HTTP_BADREQUEST, 'other client');
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t, '',
+    '&client_secret=post-secret'), HTTP_SUCCESS);
+  CheckEqual(t.RefreshToken, '', 'not registered for refresh_token');
+  // a code is short-lived
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  inc(fNow, 61);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t),
+    HTTP_BADREQUEST, 'expired');
+  fNow := UnixTimeUtc;
+  // RFC 8252 loopback redirect: the exact URI of the request
+  loopcb := 'http://localhost:4242/callback';
+  code := NewCode('public-app', loopcb, VERIFIER);
+  CheckEqual(Exchange('public-app', code, 'http://localhost:4243/callback',
+    VERIFIER, t), HTTP_BADREQUEST);
+  CheckEqual(Exchange('public-app', code, loopcb, VERIFIER, t), HTTP_SUCCESS);
+  // transport errors
+  r := Call('GET', '/oauth/token');
+  CheckEqual(r.Status, HTTP_NOTALLOWED);
+  r := Call('POST', '/oauth/token', '{}', JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  r := PostForm('/oauth/token', 'grant_type=authorization_code' +
+    '&grant_type=refresh_token&client_id=public-app');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
+  r := PostForm('/oauth/token', 'grant_type=password&client_id=public-app');
+  CheckEqual(JsonU(r.Body, 'error'), 'unsupported_grant_type');
+  r := PostForm('/oauth/token', 'client_id=public-app');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
+end;
+
+procedure TTestOAuth2Server.RefreshRotation;
+var
+  t, t1, t2, t3: TOAuth2TokenResponse;
+  access: TOAuth2AccessToken;
+begin
+  NewServer;
+  Check(NewTokens('public-app', t1));
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t2), HTTP_SUCCESS);
+  Check(t2.RefreshToken <> t1.RefreshToken, 'rotated');
+  Check(t2.AccessToken <> t1.AccessToken);
+  CheckEqual(t2.Scope, 'read');
+  CheckEqual(ord(Bearer(t2.AccessToken, ['read'])), ord(oeNone));
+  CheckEqual(Refresh('post-app', t2.RefreshToken, t,
+    '', '&client_secret=post-secret'), HTTP_BADREQUEST, 'other client');
+  // reuse of a rotated token: the whole grant is revoked
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t), HTTP_BADREQUEST);
+  CheckEqual(t.AccessToken, 'invalid_grant');
+  CheckEqual(Refresh('public-app', t2.RefreshToken, t), HTTP_BADREQUEST);
+  CheckEqual(ord(Bearer(t2.AccessToken, [])), ord(oeInvalidToken));
+  CheckEqual(ord(Bearer(t1.AccessToken, [])), ord(oeInvalidToken));
+  // narrowing of the scope, within the grant
+  Check(NewTokens('basic-app', t1, 'read write', BASIC_APP));
+  CheckEqual(t1.Scope, 'read write');
+  CheckEqual(Refresh('', t1.RefreshToken, t, BASIC_APP, '&scope=admin'),
+    HTTP_BADREQUEST);
+  CheckEqual(t.AccessToken, 'invalid_scope');
+  CheckEqual(Refresh('', t1.RefreshToken, t, BASIC_APP, '&resource=' +
+    UrlEncode(OTHER)), HTTP_BADREQUEST);
+  CheckEqual(t.AccessToken, 'invalid_target');
+  CheckEqual(Refresh('', t1.RefreshToken, t2, BASIC_APP, '&scope=write'),
+    HTTP_SUCCESS);
+  CheckEqual(t2.Scope, 'write');
+  CheckEqual(ord(fResource.Verify('Bearer ' + t2.AccessToken, [], access)),
+    ord(oeNone));
+  CheckEqual(OAuth2ScopeJoin(access.Scopes), 'write');
+  CheckEqual(Refresh('', t2.RefreshToken, t3, BASIC_APP), HTTP_SUCCESS);
+  CheckEqual(t3.Scope, 'read write', 'the grant keeps its scopes');
+  // expiry of a refresh token
+  inc(fNow, 31 * SecsPerDay);
+  CheckEqual(Refresh('', t3.RefreshToken, t, BASIC_APP), HTTP_BADREQUEST);
+  // grace delay: a parallel refresh does not revoke the grant
+  NewServer(30);
+  Check(NewTokens('public-app', t1));
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t2), HTTP_SUCCESS);
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t), HTTP_BADREQUEST);
+  CheckEqual(Refresh('public-app', t2.RefreshToken, t3), HTTP_SUCCESS,
+    'grant still active');
+  // but not an older generation
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t), HTTP_BADREQUEST);
+  CheckEqual(Refresh('public-app', t3.RefreshToken, t), HTTP_BADREQUEST,
+    'revoked');
+  // the grant outlives the access tokens, even longer than refresh tokens
+  NewServer(0, true, 7200);
+  Check(NewTokens('public-app', t1));
+  CheckEqual(t1.ExpiresIn, 7200);
+  CheckEqual(ord(fResource.Verify('Bearer ' + t1.AccessToken, [], access)),
+    ord(oeNone));
+  inc(fNow, 3000);
+  CheckEqual(Refresh('public-app', t1.RefreshToken, t2), HTTP_SUCCESS);
+  CheckEqual(t2.ExpiresIn, 7200);
+  inc(fNow, 7000); // refresh token expired, new access token still valid
+  Check(fServer.GrantActive(access.GrantId), 'grant covers the access token');
+  CheckEqual(Refresh('public-app', t2.RefreshToken, t), HTTP_BADREQUEST);
+  inc(fNow, 300);
+  Check(not fServer.GrantActive(access.GrantId), 'grant expired');
+end;
+
+procedure TTestOAuth2Server.ClientAuthentication;
+var
+  t: TOAuth2TokenResponse;
+  r: TOAuth2ServerResponse;
+  code: RawUtf8;
+begin
+  NewServer;
+  // client_secret_basic
+  code := NewCode('basic-app', APP_CB, VERIFIER);
+  r := PostForm('/oauth/token', OAuth2Form(['grant_type', 'authorization_code',
+    'code', code, 'redirect_uri', APP_CB, 'code_verifier', VERIFIER]),
+    'Authorization: Basic YmFzaWMtYXBwOndyb25n'); // basic-app:wrong
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client');
+  Check(PosEx('WWW-Authenticate: Basic', r.Headers) > 0);
+  CheckEqual(Exchange('basic-app', code, APP_CB, VERIFIER, t, '',
+    '&client_secret=basic-secret'), HTTP_UNAUTHORIZED, 'post for basic');
+  CheckEqual(Exchange('basic-app', code, APP_CB, VERIFIER, t, BASIC_APP,
+    '&client_secret=basic-secret'), HTTP_UNAUTHORIZED, 'two methods');
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t, BASIC_APP),
+    HTTP_UNAUTHORIZED, 'two client_id');
+  CheckEqual(Exchange('basic-app', code, APP_CB, VERIFIER, t,
+    'Authorization: Bearer abc'), HTTP_UNAUTHORIZED, 'bearer');
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t, BASIC_APP), HTTP_SUCCESS);
+  // client_secret_post
+  code := NewCode('post-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t, '',
+    '&client_secret=wrong'), HTTP_UNAUTHORIZED);
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t),
+    HTTP_UNAUTHORIZED, 'no secret');
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t,
+    'Authorization: Basic cG9zdC1hcHA6cG9zdC1zZWNyZXQ='), // post-app:post-secret
+    HTTP_UNAUTHORIZED, 'basic for post');
+  CheckEqual(Exchange('post-app', code, APP_CB, VERIFIER, t, '',
+    '&client_secret=post-secret'), HTTP_SUCCESS);
+  // none
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t, '',
+    '&client_secret=x'), HTTP_UNAUTHORIZED, 'secret for a public client');
+  CheckEqual(Exchange('unknown', code, APP_CB, VERIFIER, t),
+    HTTP_UNAUTHORIZED);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t), HTTP_SUCCESS);
+end;
+
+procedure TTestOAuth2Server.ClientCredentials;
+var
+  r: TOAuth2ServerResponse;
+  t: TOAuth2TokenResponse;
+  access: TOAuth2AccessToken;
+  desc: RawUtf8;
+begin
+  NewServer;
+  r := PostForm('/oauth/token', 'grant_type=client_credentials', BASIC_APP);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  Check(OAuth2ParseTokenJson(r.Body, t, desc) = oeNone);
+  CheckEqual(t.RefreshToken, '');
+  CheckEqual(t.Scope, 'read');
+  CheckEqual(ord(fResource.Verify('Bearer ' + t.AccessToken, ['read'],
+    access)), ord(oeNone));
+  CheckEqual(access.Subject, 'basic-app');
+  CheckEqual(access.ClientId, 'basic-app');
+  r := PostForm('/oauth/token', 'grant_type=client_credentials&scope=write',
+    BASIC_APP);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  r := PostForm('/oauth/token', 'grant_type=client_credentials&scope=admin',
+    BASIC_APP);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_scope');
+  r := PostForm('/oauth/token', 'grant_type=client_credentials&resource=' +
+    UrlEncode('https://evil.example.com'), BASIC_APP);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_target');
+  r := PostForm('/oauth/token',
+    'grant_type=client_credentials&client_id=public-app');
+  CheckEqual(JsonU(r.Body, 'error'), 'unauthorized_client');
+end;
+
+procedure TTestOAuth2Server.Revocation;
+var
+  t, t2, other: TOAuth2TokenResponse;
+  r: TOAuth2ServerResponse;
+begin
+  NewServer;
+  // a refresh token revokes its grant
+  Check(NewTokens('public-app', t));
+  r := PostForm('/oauth/revoke', OAuth2Form(['token', t.RefreshToken,
+    'token_type_hint', 'refresh_token', 'client_id', 'public-app']));
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(r.Body, '');
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_BADREQUEST);
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeInvalidToken));
+  // an access token too
+  Check(NewTokens('public-app', t));
+  r := PostForm('/oauth/revoke', OAuth2Form(['token', t.AccessToken,
+    'client_id', 'public-app']));
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeInvalidToken));
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_BADREQUEST);
+  // unknown token, or a token of another client: 200, nothing revoked
+  r := PostForm('/oauth/revoke', 'token=unknown&client_id=public-app');
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  Check(NewTokens('public-app', t));
+  Check(NewTokens('basic-app', other, '', BASIC_APP));
+  r := PostForm('/oauth/revoke', 'token=' + t.RefreshToken, BASIC_APP);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeNone));
+  // client authentication is required
+  r := PostForm('/oauth/revoke', 'token=' + other.RefreshToken +
+    '&client_id=basic-app');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED);
+  CheckEqual(ord(Bearer(other.AccessToken, [])), ord(oeNone));
+  r := PostForm('/oauth/revoke', 'client_id=public-app');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
+  r := Call('GET', '/oauth/revoke');
+  CheckEqual(r.Status, HTTP_NOTALLOWED);
+end;
+
+procedure TTestOAuth2Server.DynamicRegistration;
+var
+  r: TOAuth2ServerResponse;
+  v: variant;
+  doc: PDocVariantData;
+  id, code, loopcb: RawUtf8;
+  t: TOAuth2TokenResponse;
+  c: TOAuth2ClientInfo;
+begin
+  NewServer;
+  loopcb := 'http://localhost:8123/callback';
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"],' +
+    '"token_endpoint_auth_method":"none","client_name":"My MCP client",' +
+    '"grant_types":["authorization_code","refresh_token"],' +
+    '"response_types":["code"],"scope":"read write"}', JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_CREATED);
+  v := _JsonFast(r.Body);
+  doc := _Safe(v);
+  id := doc^.U['client_id'];
+  Check(length(id) >= 32);
+  Check(doc^.GetValueIndex('client_secret') < 0, 'public client');
+  CheckEqual(doc^.U['token_endpoint_auth_method'], 'none');
+  CheckEqual(doc^.U['client_name'], 'My MCP client');
+  CheckEqual(doc^.U['scope'], 'read write');
+  CheckEqual(doc^.A['redirect_uris']^.ToJson, '["' + loopcb + '"]');
+  Check(fServer.Store.GetClient(id, c));
+  Check(c.IsDynamic);
+  // the full flow with this client
+  code := NewCode(id, loopcb, VERIFIER, 'write');
+  CheckEqual(Exchange(id, code, loopcb, VERIFIER, t), HTTP_SUCCESS);
+  CheckEqual(t.Scope, 'write');
+  Check(t.RefreshToken <> '');
+  // a confidential client by default (client_secret_basic)
+  r := Call('POST', '/oauth/register', '{"redirect_uris":' +
+    '["https://chat.example.com/oauth/abc-1"]}', JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_CREATED);
+  CheckEqual(JsonU(r.Body, 'token_endpoint_auth_method'), 'client_secret_basic');
+  Check(length(JsonU(r.Body, 'client_secret')) >= 43);
+  // refused
+  r := Call('POST', '/oauth/register', '{"redirect_uris":' +
+    '["https://evil.example.com/cb"]}', JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_BADREQUEST);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_redirect_uri');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":' +
+    '["https://chat.example.com/oauth/a/b"]}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_redirect_uri');
+  r := Call('POST', '/oauth/register', '{}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_redirect_uri');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"],' +
+    '"grant_types":["client_credentials"]}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"],' +
+    '"token_endpoint_auth_method":"private_key_jwt"}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"],' +
+    '"scope":"delete"}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"],' +
+    '"response_types":["token"]}', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  r := Call('POST', '/oauth/register', 'not json', JSON_CONTENT_TYPE);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + loopcb + '"]}',
+    'text/plain');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client_metadata');
+  // a dynamic client follows the current allowlist
+  c.ClientId := 'dyn';
+  c.IsDynamic := true;
+  c.RedirectUris := TRawUtf8DynArrayFrom(['https://app.example.com/cb']);
+  Check(fServer.Store.AddClient(c));
+  r := Authorize('dyn', APP_CB, VERIFIER);
+  CheckEqual(r.Status, HTTP_BADREQUEST, 'not in the allowlist');
+  // disabled
+  NewServer(0, false);
+  Check(not fServer.Process(OAuth2ServerRequest('POST', '/oauth/register',
+    '{"redirect_uris":["' + loopcb + '"]}', JSON_CONTENT_TYPE), r));
+end;
+
+procedure TTestOAuth2Server.BearerVerification;
+var
+  t, t2: TOAuth2TokenResponse;
+  access: TOAuth2AccessToken;
+  forged: RawUtf8;
+  jwt: TJwtAbstract;
+  rs: TOAuth2ResourceServer;
+  code: RawUtf8;
+begin
+  NewServer;
+  Check(NewTokens('public-app', t));
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeNone));
+  CheckEqual(ord(Bearer(t.AccessToken, ['read'])), ord(oeNone));
+  CheckEqual(ord(Bearer(t.AccessToken, ['write'])), ord(oeInsufficientScope));
+  CheckEqual(ord(fResource.Verify('', [], access)), ord(oeInvalidRequest));
+  CheckEqual(ord(fResource.Verify('Basic abc', [], access)),
+    ord(oeInvalidRequest));
+  CheckEqual(ord(fResource.Verify('bearer ' + t.AccessToken, [], access)),
+    ord(oeNone), 'case-insensitive scheme');
+  // bad signature: same claims, another key
+  jwt := OAuth2JwtHS256('another secret of at least 32 bytes long');
+  try
+    jwt.Options := jwt.Options + [joAllowUnexpectedClaims];
+    forged := jwt.Compute(['iss', ISSUER, 'sub', 'alice', 'aud', MCP,
+      'client_id', 'public-app', 'scope', 'read', 'iat', fNow,
+      'exp', fNow + 3600, 'jti', 'x', OAUTH2_GRANT_CLAIM, 'g']);
+  finally
+    jwt.Free;
+  end;
+  CheckEqual(ord(Bearer(forged, [])), ord(oeInvalidToken), 'signature');
+  forged := t.AccessToken;
+  forged[length(forged) - 2] := AnsiChar(ord(forged[length(forged) - 2]) xor 1);
+  CheckEqual(ord(Bearer(forged, [])), ord(oeInvalidToken), 'tampered');
+  // wrong audience: a token for another resource
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t2, '',
+    '&resource=' + UrlEncode(OTHER)), HTTP_BADREQUEST, 'differs from request');
+  Authorize('public-app', APP_CB, VERIFIER, '&resource=' + UrlEncode(OTHER));
+  code := QueryParam(fServer.ApproveAuthorization(fPending.Id, 'bob', 'read'),
+    'code');
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t2), HTTP_SUCCESS);
+  CheckEqual(ord(Bearer(t2.AccessToken, [])), ord(oeInvalidToken), 'aud');
+  // wrong issuer
+  rs := TOAuth2ResourceServer.Create('https://evil.example.com', MCP,
+    fServer.Jwt, []);
+  try
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeInvalidToken), 'iss');
+  finally
+    rs.Free;
+  end;
+  // expired
+  inc(fNow, 3601);
+  CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeInvalidToken), 'exp');
+  dec(fNow, 3601);
+  // revoked grant: at once when notified, else after the cache delay
+  rs := fServer.NewResourceServer(MCP, []);
+  try
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeNone));
+    Check(fServer.RevokeGrant(access.GrantId));
+    Check(not fServer.RevokeGrant(access.GrantId), 'already revoked');
+    CheckEqual(ord(Bearer(t.AccessToken, [])), ord(oeInvalidToken), 'revoked');
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeNone), 'cached');
+    rs.GrantRevoked(access.GrantId);
+    CheckEqual(ord(rs.Verify('Bearer ' + t.AccessToken, [], access)),
+      ord(oeInvalidToken));
+  finally
+    rs.Free;
+  end;
+  // RFC 6750 / RFC 9728 challenges
+  CheckEqual(fResource.WwwAuthenticate(oeInvalidRequest, []),
+    'Bearer resource_metadata="https://api.example.com/.well-known/' +
+    'oauth-protected-resource/mcp"');
+  CheckEqual(fResource.WwwAuthenticate(oeInvalidToken, ['read']),
+    'Bearer resource_metadata="https://api.example.com/.well-known/' +
+    'oauth-protected-resource/mcp", error="invalid_token", ' +
+    'error_description="The access token is invalid, expired or revoked", ' +
+    'scope="read"');
+  CheckEqual(fResource.WwwAuthenticate(oeInsufficientScope, ['read', 'write']),
+    'Bearer resource_metadata="https://api.example.com/.well-known/' +
+    'oauth-protected-resource/mcp", error="insufficient_scope", ' +
+    'error_description="The access token lacks a required scope", ' +
+    'scope="read write"');
+end;
+
+procedure TTestOAuth2Server.PurgeExpired;
+var
+  r: TOAuth2ServerResponse;
+  p: TOAuth2PendingAuthorization;
+  c: TOAuth2Code;
+  cl: TOAuth2ClientInfo;
+  url, id: RawUtf8;
+begin
+  NewServer;
+  Authorize('public-app', APP_CB, VERIFIER);
+  url := fServer.ApproveAuthorization(fPending.Id, 'alice', 'read');
+  Authorize('public-app', APP_CB, VERIFIER);
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + LOOP_CB +
+    '"],"token_endpoint_auth_method":"none"}', JSON_CONTENT_TYPE);
+  id := JsonU(r.Body, 'client_id');
+  Check(fServer.Store.GetPending(fPending.Id, p));
+  Check(fServer.Store.GetCode(OAuth2TokenHash(QueryParam(url, 'code')), c));
+  inc(fNow, 700);
+  fServer.Purge;
+  Check(not fServer.Store.GetPending(fPending.Id, p));
+  Check(not fServer.Store.GetCode(OAuth2TokenHash(QueryParam(url, 'code')), c));
+  Check(fServer.Store.GetClient(id, cl), 'recent client');
+  inc(fNow, 31 * SecsPerDay);
+  fServer.Purge;
+  Check(not fServer.Store.GetClient(id, cl), 'unused dynamic client');
+  Check(fServer.Store.GetClient('public-app', cl), 'static client');
+end;
+
+procedure TTestOAuth2Server.HttpRoundTrip;
+var
+  http: THttpServer;
+  client: THttpClientSocket;
+  port: RawUtf8;
+  t: TOAuth2TokenResponse;
+  desc, auth: RawUtf8;
+begin
+  NewServer;
+  // a fixed port on the loopback only: no firewall prompt
+  port := '18083';
+  http := THttpServer.Create('127.0.0.1:' + port, nil, nil, 'oauth2test', 2);
+  try
+    http.OnRequest := OnHttp;
+    http.WaitStarted(10);
+    client := THttpClientSocket.Open('127.0.0.1', port);
+    try
+      CheckEqual(client.Get(OAUTH2_WELL_KNOWN_AS), HTTP_SUCCESS);
+      CheckEqual(JsonU(client.Content, 'issuer'), ISSUER);
+      CheckEqual(client.Get(OAUTH2_WELL_KNOWN_RESOURCE + '/mcp'), HTTP_SUCCESS);
+      CheckEqual(JsonU(client.Content, 'resource'), MCP);
+      CheckEqual(client.Post('/oauth/token', 'grant_type=client_credentials',
+        FORM_TYPE, 0, BASIC_APP), HTTP_SUCCESS);
+      Check(OAuth2ParseTokenJson(client.Content, t, desc) = oeNone);
+      Check(PosEx('no-store', client.Headers) > 0);
+      CheckEqual(client.Post('/oauth/token', 'grant_type=client_credentials',
+        FORM_TYPE), HTTP_UNAUTHORIZED);
+      CheckEqual(JsonU(client.Content, 'error'), 'invalid_client');
+      CheckEqual(client.Get('/api/me', 0,
+        'Authorization: Bearer ' + t.AccessToken), HTTP_SUCCESS);
+      CheckEqual(JsonU(client.Content, 'sub'), 'basic-app');
+      CheckEqual(client.Get('/api/me'), HTTP_UNAUTHORIZED);
+      auth := client.HeaderGetValue('WWW-AUTHENTICATE');
+      CheckUtf8(IdemPChar(pointer(auth), 'BEARER RESOURCE_METADATA="'), auth);
+      CheckEqual(client.Get('/nope'), HTTP_NOTFOUND);
+    finally
+      client.Free;
+    end;
+  finally
+    http.Free;
+  end;
 end;
 
 end.
