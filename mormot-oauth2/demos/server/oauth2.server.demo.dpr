@@ -198,7 +198,8 @@ end;
 
 function TDemo.OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
-  path: RawUtf8;
+  path, query: RawUtf8;
+  p: PtrInt;
 begin
   // the OAuth 2.1 endpoints, then the RFC 9728 metadata, then our routes
   result := fServer.Request(Ctxt);
@@ -208,11 +209,16 @@ begin
   if result <> HTTP_NOTFOUND then
     exit;
   path := Ctxt.Url;
-  if PosExChar('?', path) > 0 then
-    SetLength(path, PosExChar('?', path) - 1);
+  query := '';
+  p := PosExChar('?', path);
+  if p > 0 then
+  begin
+    query := copy(path, p + 1, maxInt); // OAuth2FormValue wants the query only
+    SetLength(path, p - 1);
+  end;
   if (path = '/login') and
      (Ctxt.Method = 'GET') then
-    result := LoginPage(Ctxt, OAuth2FormValue(Ctxt.Url, 'id'), '')
+    result := LoginPage(Ctxt, OAuth2FormValue(query, 'id'), '')
   else if (path = '/login') and
           (Ctxt.Method = 'POST') then
     result := Login(Ctxt)
