@@ -90,5 +90,5 @@ RFC 7662 introspection, DPoP, `private_key_jwt`, an ORM store and OpenID Connect
 
 ## Tested compilers (2026-12-20)
 - Delphi 13.2 Florence (Win64)
-- Free Pascal 3.2.2 (Win64)
+- Free Pascal 3.2.3 (Win64) and 3.2.4 (Linux x86_64)
 - mORMot 2 master `a28ce5515`
