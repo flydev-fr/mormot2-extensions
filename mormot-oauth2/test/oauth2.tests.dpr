@@ -15,7 +15,8 @@ uses
   mormot.core.test,
   test.oauth2.core,
   test.oauth2.client,
-  test.oauth2.server;
+  test.oauth2.server,
+  test.oauth2.e2e;
 
 type
   TOAuth2Tests = class(TSynTestsLogged)
@@ -28,7 +29,8 @@ begin
   AddCase([
     TTestOAuth2Core,
     TTestOAuth2Client,
-    TTestOAuth2Server
+    TTestOAuth2Server,
+    TTestOAuth2EndToEnd
   ]);
 end;
 
