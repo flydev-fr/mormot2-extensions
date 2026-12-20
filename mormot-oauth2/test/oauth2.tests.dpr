@@ -17,7 +17,8 @@ uses
   test.oauth2.client,
   test.oauth2.server,
   test.oauth2.e2e,
-  test.oauth2.orm;
+  test.oauth2.orm,
+  test.oauth2.hardening;
 
 type
   TOAuth2Tests = class(TSynTestsLogged)
@@ -32,7 +33,8 @@ begin
     TTestOAuth2Client,
     TTestOAuth2Server,
     TTestOAuth2EndToEnd,
-    TTestOAuth2Orm
+    TTestOAuth2Orm,
+    TTestOAuth2Hardening
   ]);
 end;
 

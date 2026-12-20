@@ -163,9 +163,16 @@ function OAuth2SameText(const A, B: RawUtf8): boolean;
 
 { ************ Scopes (RFC 6749 3.3) }
 
+const
+  /// the longest space-delimited scope, in characters
+  // - the values are deduplicated one against the others: an unbounded scope
+  // would cost a quadratic time
+  OAUTH2_SCOPE_MAX_LENGTH = 4096;
+
 /// split a space-delimited scope into its distinct values, in their order
 // - returns false if a value has a forbidden character (outside
-// %x21 / %x23-5B / %x5D-7E) - Scopes is then nil
+// %x21 / %x23-5B / %x5D-7E) or if Scope is longer than
+// OAUTH2_SCOPE_MAX_LENGTH - Scopes is then nil
 function OAuth2ScopeSplit(const Scope: RawUtf8;
   out Scopes: TRawUtf8DynArray): boolean;
 
@@ -239,6 +246,17 @@ function OAuth2MetadataUrl(const Issuer: RawUtf8): RawUtf8;
 
 
 { ************ Form and query helpers }
+
+/// encode a value as application/x-www-form-urlencoded
+// - as UrlEncode(), but a NUL byte is encoded as %00 instead of ending the
+// text: what is sent is the whole value
+function OAuth2FormEncode(const Text: RawUtf8): RawUtf8;
+
+/// decode an application/x-www-form-urlencoded name or value
+// - as UrlDecode(), but a text holding a raw NUL byte, which is not
+// form-urlencoded, is returned as it is instead of being cut at this byte:
+// it is never mistaken for the value before the NUL
+function OAuth2FormDecode(const Text: RawUtf8): RawUtf8;
 
 /// encode name/value pairs as application/x-www-form-urlencoded, skipping
 // the pairs whose value is '' - e.g. OAuth2Form(['a','1','b',''])='a=1'
@@ -469,6 +487,8 @@ var
 begin
   result := false;
   Scopes := nil;
+  if length(Scope) > OAUTH2_SCOPE_MAX_LENGTH then
+    exit;
   i := 1;
   while i <= length(Scope) do
   begin
@@ -788,6 +808,46 @@ end;
 
 { ************ Form and query helpers }
 
+function OAuth2FormEncode(const Text: RawUtf8): RawUtf8;
+var
+  w: TTextWriter;
+  tmp: TTextWriterStackBuffer;
+  i, b: PtrInt;
+begin
+  if PosExChar(#0, Text) = 0 then
+  begin
+    result := UrlEncode(Text);
+    exit;
+  end;
+  // UrlEncode() stops at a NUL byte: encode what is around each of them
+  w := TTextWriter.CreateOwnedStream(tmp);
+  try
+    b := 1;
+    for i := 1 to length(Text) + 1 do
+      if (i > length(Text)) or
+         (Text[i] = #0) then
+      begin
+        if i > b then
+          w.AddString(UrlEncode(copy(Text, b, i - b)));
+        if i <= length(Text) then
+          w.AddShort('%00');
+        b := i + 1;
+      end;
+    w.SetText(result);
+  finally
+    w.Free;
+  end;
+end;
+
+function OAuth2FormDecode(const Text: RawUtf8): RawUtf8;
+begin
+  // UrlDecode() stops at a NUL byte
+  if PosExChar(#0, Text) = 0 then
+    result := UrlDecode(Text)
+  else
+    result := Text;
+end;
+
 function OAuth2Form(const NameValuePairs: array of RawUtf8): RawUtf8;
 var
   i: PtrInt;
@@ -801,7 +861,7 @@ begin
       if result <> '' then
         result := result + '&';
       result := result + UrlEncodeName(NameValuePairs[i]) + '=' +
-        UrlEncode(NameValuePairs[i + 1]);
+        OAuth2FormEncode(NameValuePairs[i + 1]);
     end;
     inc(i, 2);
   end;
@@ -831,7 +891,7 @@ begin
     while (eq < e) and
           (Form[eq] <> '=') do
       inc(eq);
-    key := UrlDecode(copy(Form, b, eq - b));
+    key := OAuth2FormDecode(copy(Form, b, eq - b));
     if key = Name then
       if Found then
       begin
@@ -843,7 +903,7 @@ begin
       begin
         Found := true;
         if eq < e then
-          result := UrlDecode(copy(Form, eq + 1, e - eq - 1));
+          result := OAuth2FormDecode(copy(Form, eq + 1, e - eq - 1));
       end;
     p := e + 1;
   end;

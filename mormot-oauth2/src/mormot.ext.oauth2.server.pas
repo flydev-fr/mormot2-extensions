@@ -871,7 +871,7 @@ begin
       inc(eq);
     if eq > p then
     begin
-      name := UrlDecode(copy(Form, p, eq - p));
+      name := OAuth2FormDecode(copy(Form, p, eq - p));
       for i := low(i) to high(i) do
         if OAUTH2_PARAM[i] = name then
         begin
@@ -881,7 +881,7 @@ begin
           begin
             include(seen, i);
             if eq < e then
-              Values[i] := UrlDecode(copy(Form, eq + 1, e - eq - 1));
+              Values[i] := OAuth2FormDecode(copy(Form, eq + 1, e - eq - 1));
           end;
           break;
         end;
@@ -902,6 +902,21 @@ begin
     if not (Challenge[i] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']) then
       exit;
   result := true;
+end;
+
+// the value of the Authorization header, '' if there is none
+// - RFC 9110 5.3, 11.6.2: Authorization is not a list - sent twice, it is two
+// credentials which another party may read in another order: false
+function GetAuthorization(const Headers: RawUtf8; out Value: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+begin
+  FindNameValue(Headers, 'AUTHORIZATION:', Value);
+  p := FindNameValue(pointer(Headers), 'AUTHORIZATION:');
+  result := (p = nil) or
+            (FindNameValue(p, 'AUTHORIZATION:') = nil);
+  if not result then
+    Value := '';
 end;
 
 function HasControlChar(const Text: RawUtf8): boolean;
@@ -2074,6 +2089,13 @@ begin
     err := oeInvalidRequest;
     desc := 'state is too long';
   end
+  else if HasControlChar(state) then
+  begin
+    // RFC 6749 A.5: not a state - and a store may not keep it as it is
+    state := '';
+    err := oeInvalidRequest;
+    desc := 'invalid state';
+  end
   else if opResource in dup then
   begin
     err := oeInvalidTarget;
@@ -2214,8 +2236,8 @@ begin
   Basic := false;
   id := ClientId;
   secret := ClientSecret;
-  auth := '';
-  FindNameValue(Request.Headers, 'AUTHORIZATION:', auth);
+  if not GetAuthorization(Request.Headers, auth) then
+    exit; // sent twice: which one is the client ?
   if auth <> '' then
   begin
     // RFC 6749 2.3.1: base64 of the form-urlencoded id ':' secret
@@ -2227,11 +2249,11 @@ begin
     if (colon <= 1) or
        (secret <> '') then
       exit; // invalid, or two authentication methods (RFC 6749 2.3)
-    id := UrlDecode(copy(decoded, 1, colon - 1));
+    id := OAuth2FormDecode(copy(decoded, 1, colon - 1));
     if (ClientId <> '') and
        (ClientId <> id) then
       exit;
-    secret := UrlDecode(copy(decoded, colon + 1, maxInt));
+    secret := OAuth2FormDecode(copy(decoded, colon + 1, maxInt));
   end;
   // always one digest, even for an unknown or a public client
   hash := OAuth2TokenHash(secret);
@@ -3031,6 +3053,13 @@ begin
       fCachePurge := Now + fCacheSeconds;
     end;
     i := fCacheHash.FindHashedForAdding(GrantId, added);
+    if Active and
+       not added and
+       not fCache[i].Active and
+       (Now < fCache[i].ExpiresAt) then
+      // a grant is never active again: GrantRevoked() was called while
+      // OnGrantActive was being asked, and its answer came first
+      exit;
     fCache[i].GrantId := GrantId;
     fCache[i].ExpiresAt := Now + fCacheSeconds;
     fCache[i].Active := Active;
@@ -3075,12 +3104,21 @@ function TOAuth2ResourceServer.Verify(const aAuthorization: RawUtf8;
   out aToken: TOAuth2AccessToken): TOAuth2Error;
 var
   token: RawUtf8;
-  i: PtrInt;
+  i, b, e: PtrInt;
 begin
   result := oeInvalidRequest;
   if not IdemPChar(pointer(aAuthorization), 'BEARER ') then
     exit;
-  token := TrimU(copy(aAuthorization, 8, maxInt));
+  // RFC 6750 2.1: spaces around the token, and nothing else
+  b := 8;
+  e := length(aAuthorization);
+  while (b <= e) and
+        (aAuthorization[b] = ' ') do
+    inc(b);
+  while (e >= b) and
+        (aAuthorization[e] = ' ') do
+    dec(e);
+  token := copy(aAuthorization, b, e - b + 1);
   if token = '' then
     exit;
   result := oeInvalidToken;
@@ -3124,8 +3162,8 @@ var
   err: TOAuth2Error;
   resp: TOAuth2ServerResponse;
 begin
-  auth := '';
-  FindNameValue(Ctxt.InHeaders, 'AUTHORIZATION:', auth);
+  // sent twice: no bearer token is trusted
+  GetAuthorization(Ctxt.InHeaders, auth);
   err := Verify(auth, aRequiredScopes, aToken);
   if err = oeNone then
   begin
