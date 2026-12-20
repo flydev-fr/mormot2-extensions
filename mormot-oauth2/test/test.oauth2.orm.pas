@@ -186,7 +186,7 @@ type
   protected
     fStore: IOAuth2Store;
     fKind: TOAuth2RaceKind;
-    fTarget, fMine: RawUtf8;
+    fTarget, fMine, fUsedBy: RawUtf8;
     fGate: POAuth2RaceGate;
     fWon, fFailed: boolean;
     procedure Execute; override;
@@ -219,7 +219,7 @@ begin
       SleepHiRes(0);
     case fKind of
       orkConsume:
-        fWon := fStore.ConsumeCode(fTarget, fMine, T0 + 600);
+        fWon := fStore.ConsumeCode(fTarget, fMine, T0 + 600, fUsedBy);
       orkRotate:
         begin
           t.Hash := fMine;
@@ -387,7 +387,10 @@ var
   k: TOAuth2Code;
   g: TOAuth2Grant;
   t, next: TOAuth2RefreshToken;
-  h: RawUtf8;
+  h, used: RawUtf8;
+  ids: TRawUtf8DynArray;
+  pend: TOAuth2PendingAuthorization;
+  code: TOAuth2Code;
 begin
   // clients
   Check(Store.AddClient(NewClient('app', false, T0)), 'add client');
@@ -442,16 +445,52 @@ begin
   CheckEqual(k.CodeChallenge, OAuth2PkceChallenge(VERIFIER));
   CheckEqual(OAuth2ScopeJoin(k.Scopes), 'read');
   Check(not Store.GetCode(OAuth2TokenHash('code2'), k));
-  Check(Store.ConsumeCode(h, 'grant1', T0 + 3600), 'consume');
+  Check(Store.ConsumeCode(h, 'grant1', T0 + 3600, used), 'consume');
+  CheckEqual(used, '', 'won');
   Check(Store.GetCode(h, k));
   CheckEqual(k.GrantId, 'grant1');
   CheckEqual(k.ExpiresAt, T0 + 3600, 'kept until');
-  Check(not Store.ConsumeCode(h, 'grant2', T0 + 7200), 'consumed once');
+  Check(not Store.ConsumeCode(h, 'grant2', T0 + 7200, used), 'consumed once');
+  CheckEqual(used, 'grant1', 'the grant of the code, to be revoked');
   Check(Store.GetCode(h, k));
   CheckEqual(k.GrantId, 'grant1', 'first consumer');
   CheckEqual(k.ExpiresAt, T0 + 3600);
-  Check(not Store.ConsumeCode(OAuth2TokenHash('code2'), 'grant2', T0),
+  Check(not Store.ConsumeCode(OAuth2TokenHash('code2'), 'grant2', T0, used),
     'unknown code');
+  CheckEqual(used, '', 'no grant');
+  // '' marks an unused code: never a consumer
+  Check(Store.AddCode(NewCode('code3', T0 + 60)));
+  Check(not Store.ConsumeCode(OAuth2TokenHash('code3'), '', T0 + 60, used),
+    'no grant to bind');
+  Check(Store.ConsumeCode(OAuth2TokenHash('code3'), 'grant3', T0 + 60, used),
+    'still unused');
+  // a deleted client takes its pending authorizations and unused codes along,
+  // even if unknown - not its used codes, nor those of another client
+  pend := NewPending('dp1', T0 + 600);
+  pend.ClientId := 'del';
+  Check(Store.AddPending(pend));
+  pend.Id := 'dp2';
+  pend.ClientId := 'DEL';
+  Check(Store.AddPending(pend));
+  code := NewCode('dc1', T0 + 60);
+  code.ClientId := 'del';
+  Check(Store.AddCode(code));
+  code := NewCode('dc2', T0 + 60);
+  code.ClientId := 'del';
+  Check(Store.AddCode(code));
+  Check(Store.ConsumeCode(OAuth2TokenHash('dc2'), 'dgrant', T0 + 600, used));
+  code := NewCode('dc3', T0 + 60);
+  code.ClientId := 'DEL';
+  Check(Store.AddCode(code));
+  Check(not Store.DeleteClient('del'), 'unknown client');
+  Check(not Store.GetPending('dp1', p), 'pending deleted');
+  Check(not Store.GetCode(OAuth2TokenHash('dc1'), k), 'unused code deleted');
+  Check(Store.GetCode(OAuth2TokenHash('dc2'), k), 'used code kept');
+  CheckEqual(k.GrantId, 'dgrant');
+  Check(Store.GetPending('dp2', p), 'case-sensitive');
+  Check(Store.GetCode(OAuth2TokenHash('dc3'), k), 'case-sensitive');
+  Check(Store.GetCode(h, k), 'codes of other clients kept');
+  Check(Store.TakePending('dp2', p));
   // grants: extended, revoked once and for all
   Check(Store.AddGrant(NewGrant('grant1', 'app', T0 + 100)));
   Check(not Store.AddGrant(NewGrant('grant1', 'app', T0 + 100)),
@@ -478,6 +517,29 @@ begin
   Check(Store.GetGrant('grant1', g));
   Check(g.Revoked, 'a revoked grant stays revoked');
   CheckEqual(g.ExpiresAt, T0 + 300);
+  // the grants of a client, to revoke them: all but the revoked ones, exactly
+  Check(Store.AddGrant(NewGrant('cg-1', 'cg-app', T0 + 100)));
+  Check(Store.AddGrant(NewGrant('cg-2', 'cg-app', T0 - 100)));
+  Check(Store.AddGrant(NewGrant('cg-3', 'cg-app', T0 + 100)));
+  Check(Store.AddGrant(NewGrant('cg-other', 'cg-other', T0 + 100)));
+  Check(Store.AddGrant(NewGrant('cg-case', 'CG-APP', T0 + 100)));
+  Check(Store.RevokeGrant('cg-3'));
+  ids := Store.ClientGrants('cg-app');
+  CheckEqual(length(ids), 2, 'client grants');
+  Check(FindRawUtf8(ids, 'cg-1') >= 0, 'live grant');
+  Check(FindRawUtf8(ids, 'cg-2') >= 0, 'expired, not purged, not revoked');
+  ids := Store.ClientGrants('CG-APP');
+  CheckEqual(length(ids), 1, 'case-sensitive client grants');
+  CheckEqual(ids[0], 'cg-case');
+  CheckEqual(length(Store.ClientGrants('cg-')), 0, 'exact client');
+  CheckEqual(length(Store.ClientGrants('cg-app%')), 0, 'no pattern');
+  CheckEqual(length(Store.ClientGrants('unknown')), 0);
+  CheckEqual(length(Store.ClientGrants('')), 0);
+  Check(Store.RevokeGrant('cg-1'));
+  Check(Store.RevokeGrant('cg-2'));
+  CheckEqual(length(Store.ClientGrants('cg-app')), 0, 'all revoked');
+  ids := Store.ClientGrants('cg-other');
+  CheckEqual(length(ids), 1, 'another client');
   // refresh tokens: rotated once, all or nothing
   Check(Store.AddGrant(NewGrant('grant2', 'app', T0 + 1000)));
   h := OAuth2TokenHash('rt1');
@@ -522,6 +584,7 @@ var
   g: TOAuth2Grant;
   t: TOAuth2RefreshToken;
   revoked: TOAuth2Grant;
+  used: RawUtf8;
 begin
   Check(Store.AddPending(NewPending('p-old', T0)));
   Check(Store.AddPending(NewPending('p-new', T0 + 100)));
@@ -530,11 +593,11 @@ begin
   Check(Store.AddGrant(NewGrant('g-live', 'app', T0 + 1000)));
   Check(Store.AddGrant(NewGrant('g-dead', 'app', T0)));
   Check(Store.AddCode(NewCode('c-live', T0 - 60)));
-  Check(Store.ConsumeCode(OAuth2TokenHash('c-live'), 'g-live', T0 - 1));
+  Check(Store.ConsumeCode(OAuth2TokenHash('c-live'), 'g-live', T0 - 1, used));
   Check(Store.AddCode(NewCode('c-dead', T0 - 60)));
-  Check(Store.ConsumeCode(OAuth2TokenHash('c-dead'), 'g-dead', T0 - 1));
+  Check(Store.ConsumeCode(OAuth2TokenHash('c-dead'), 'g-dead', T0 - 1, used));
   Check(Store.AddCode(NewCode('c-orphan', T0 - 60)));
-  Check(Store.ConsumeCode(OAuth2TokenHash('c-orphan'), 'g-none', T0 - 1));
+  Check(Store.ConsumeCode(OAuth2TokenHash('c-orphan'), 'g-none', T0 - 1, used));
   Check(Store.AddRefreshToken(NewToken('r-old', 'g-live', 1, T0)));
   Check(Store.AddRefreshToken(NewToken('r-new', 'g-live', 1, T0 + 100)));
   Check(Store.AddClient(NewClient('dyn-idle', true, T0 - 5000)));
@@ -591,6 +654,7 @@ var
   p: TOAuth2PendingAuthorization;
   kind: TOAuth2RaceKind;
   target: RawUtf8;
+  usedby: array[0 .. RACE_THREADS - 1] of RawUtf8;
   i, j, won, stored: integer;
 begin
   Check(Stores[0].AddCode(NewCode('race-code', T0 + 60)));
@@ -631,9 +695,18 @@ begin
         inc(won);
         winner := threads[i].fMine;
       end;
+      usedby[i] := threads[i].fUsedBy;
       threads[i].Free;
     end;
     CheckEqual(won, 1, 'exactly one winner');
+    if kind = orkConsume then
+      // every loser knows the grant of the winner, to revoke it
+      for i := 0 to high(usedby) do
+        if usedby[i] <> '' then
+          CheckEqual(usedby[i], winner, 'grant of the winner')
+        else
+          Check(OAuth2TokenHash(FormatUtf8('race-%', [i])) = winner,
+            'a loser knows the grant');
     for i := 0 to high(Stores) do
       case kind of
         orkConsume:
@@ -692,7 +765,7 @@ var
   k: TOAuth2Code;
   p: TOAuth2PendingAuthorization;
   t: TOAuth2RefreshToken;
-  h, next: RawUtf8;
+  h, next, used: RawUtf8;
 
   function Claimed(const Target: RawUtf8): boolean;
   begin
@@ -706,12 +779,13 @@ begin
   h := OAuth2TokenHash('rb-code');
   Check(istore.AddCode(NewCode('rb-code', T0 + 60)));
   Store.FailCommits := 1;
-  Check(not istore.ConsumeCode(h, 'rb-grant', T0 + 600), 'commit failed');
+  Check(not istore.ConsumeCode(h, 'rb-grant', T0 + 600, used), 'commit failed');
+  CheckEqual(used, '', 'not used: nothing to revoke');
   Check(istore.GetCode(h, k));
   CheckEqual(k.GrantId, '', 'code unchanged');
   CheckEqual(k.ExpiresAt, T0 + 60);
   Check(not Claimed('code:' + h), 'claim undone');
-  Check(istore.ConsumeCode(h, 'rb-grant', T0 + 600), 'retry');
+  Check(istore.ConsumeCode(h, 'rb-grant', T0 + 600, used), 'retry');
   Check(Claimed('code:' + h));
   // TakePending
   Check(istore.AddPending(NewPending('rb-pending', T0 + 60)));
@@ -743,14 +817,17 @@ begin
   Store.TransactionWaitMS := 0;
   Check(Store.Orm.TransactionBegin(TOrmOAuth2Code, 2), 'application');
   try
-    Check(not istore.ConsumeCode(h, 'rb-grant2', T0 + 600), 'no transaction');
+    Check(not istore.ConsumeCode(h, 'rb-grant2', T0 + 600, used),
+      'no transaction');
+    CheckEqual(used, '');
   finally
     Store.Orm.Commit(2);
   end;
   Check(istore.GetCode(h, k));
   CheckEqual(k.GrantId, '', 'code unchanged');
   Check(not Claimed('code:' + h));
-  Check(istore.ConsumeCode(h, 'rb-grant2', T0 + 600), 'after the transaction');
+  Check(istore.ConsumeCode(h, 'rb-grant2', T0 + 600, used),
+    'after the transaction');
 end;
 
 procedure TTestOAuth2Orm.Rollback;

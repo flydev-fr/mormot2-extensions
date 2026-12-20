@@ -122,12 +122,16 @@ begin
   err := '';
   if Error <> '' then
     err := '<p style="color:#b00">' + HtmlEscape(Error) + '</p>';
+  // every value is escaped: the client chose its name (RFC 7591), and another
+  // client may copy it - the host which receives the answer tells them apart
   result := Html(Ctxt, '<h1>Sign in</h1>' +
     '<p><b>DEMO ONLY</b>: the user is <code>' + DEMO_USER + '</code>, its ' +
     'password <code>' + DEMO_PASSWORD + '</code>.</p>' +
     '<p>The application <b>' + HtmlEscape(p.ClientName) + '</b> (' +
     HtmlEscape(p.ClientId) + ') asks to access ' + HtmlEscape(p.Resource) +
-    ' on your behalf.</p>' + err +
+    ' on your behalf.</p>' +
+    '<p>You will then be sent back to <b>' +
+    HtmlEscape(OAuth2RedirectHost(p.RedirectUri)) + '</b>.</p>' + err +
     '<form method="post" action="/login">' +
     '<input type="hidden" name="id" value="' + HtmlEscape(p.Id) + '">' +
     '<p><label>User <input name="username" autocomplete="username"></label>' +

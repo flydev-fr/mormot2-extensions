@@ -7,8 +7,9 @@ Pure mORMot 2 OAuth 2.1: an authorization server, a resource server guard and a 
 - `mormot.ext.oauth2.server`: authorization server and resource server.
   - Endpoints: RFC 8414 metadata, `authorize`, `token`, RFC 7009 `revoke`, RFC 7662 `introspect` (optional, for the confidential clients listed in `IntrospectionClients`, restricted to their resources by `OnIntrospectAudience`), RFC 7591 `register` (optional).
   - The code flow requires PKCE S256 and supports RFC 8707 `resource`. Every redirect carries RFC 9207 `iss`.
-  - Refresh tokens rotate, and reusing one revokes the whole grant.
-  - Access tokens are JWTs signed by any mORMot `TJwtAbstract`.
+  - Refresh tokens rotate, and reusing one revokes the whole grant, even in parallel. A code replayed, even in parallel, revokes its grant too.
+  - `DeleteClient` revokes all the grants of the client and drops its pending authorizations and unused codes.
+  - Access tokens are RFC 9068 JWTs (`typ` `at+jwt`) signed by any mORMot `TJwtAbstract`. The resource server and introspection refuse any other `typ`, and require every RFC 9068 claim, `iat` and `jti` included.
   - A thread-safe in-memory store is included; plug your own behind `IOAuth2Store`.
 - `mormot.ext.oauth2.client`: provider-agnostic client.
   - RFC 8414 discovery, falling back to OpenID Connect discovery.
@@ -43,6 +44,7 @@ begin
 end;
 ```
 `MyLoginAndConsent` receives the validated pending request. It renders a page, then calls `ApproveAuthorization(Pending.Id, Subject, Scope)` or `DenyAuthorization(Pending.Id)`, and redirects the browser to the URL they return.
+Your consent page must HTML-escape `Pending.ClientName`, which the client chose, and should show `OAuth2RedirectHost(Pending.RedirectUri)` beside it, since another client may copy that name.
 
 ## Persistent store
 `mormot.ext.oauth2.server.orm` keeps clients, grants and tokens across restarts. `TOAuth2OrmStore` implements `IOAuth2Store` over any `IRestOrm`: SQLite3, external SQL or MongoDB.

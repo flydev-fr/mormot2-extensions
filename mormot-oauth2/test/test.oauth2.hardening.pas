@@ -14,6 +14,7 @@ uses
   mormot.core.os,
   mormot.core.unicode,
   mormot.core.text,
+  mormot.core.fmt,
   mormot.core.buffers,
   mormot.core.json,
   mormot.core.variants,
@@ -39,6 +40,24 @@ type
     function Tokens: integer;
   end;
 
+  /// a store where another request wins a race at a chosen step, as a
+  // concurrent request or process would - interleavings that threads only
+  // reach by chance
+  TOAuth2RacingStore = class(TOAuth2CountingStore, IOAuth2Store)
+  public
+    /// AddGrant() deletes this client first, as a concurrent DeleteClient()
+    DeleteOnAddGrant: RawUtf8;
+    /// RotateRefreshToken() rotates the token first, as a concurrent refresh
+    RotateFirst: boolean;
+    /// ConsumeCode() runs this first, e.g. the same exchange which wins
+    OnConsume: TThreadMethod;
+    function AddGrant(const Grant: TOAuth2Grant): boolean;
+    function ConsumeCode(const Hash, GrantId: RawUtf8; KeepUntil: TUnixTime;
+      out UsedBy: RawUtf8): boolean;
+    function RotateRefreshToken(const Hash: RawUtf8; Now: TUnixTime;
+      const Successor: TOAuth2RefreshToken): boolean;
+  end;
+
   /// the work of one thread of a race: returns its outcome
   TOnHardeningWork = function(Index: integer): integer of object;
 
@@ -49,6 +68,9 @@ type
     fNow: TUnixTime;
     fPending: TOAuth2PendingAuthorization;
     fRaceForm, fRaceId: RawUtf8;
+    fRaceBodies: TRawUtf8DynArray;
+    fRaceWinner: TOAuth2TokenResponse;
+    fRevokedCount: integer;
     fRevokeDuringCheck: boolean;
     fDenyOther: boolean;
     fFlowsDone: integer;
@@ -61,6 +83,8 @@ type
     function OnHttp(Ctxt: THttpServerRequestAbstract): cardinal;
     function OnIntrospectAudience(const CallerId, Audience: RawUtf8): boolean;
     function RacyGrantActive(const GrantId: RawUtf8): boolean;
+    procedure CountGrantRevoked(const GrantId: RawUtf8);
+    procedure WinCodeRace;
     function NewServerOn(const Store: IOAuth2Store; aGrace: integer;
       aClients: boolean): TOAuth2Server;
     procedure NewServer(const Store: IOAuth2Store = nil; aGrace: integer = 0);
@@ -107,6 +131,8 @@ type
     function WorkFlowOrPurge(Index: integer): integer;
     procedure CheckHostileStore(const Store: IOAuth2Store);
     procedure CheckServerRaces(aGrace: integer);
+    procedure CheckTyp(const GrantId: RawUtf8; Iat: TUnixTime);
+    procedure CheckClientDeletion(const Store: IOAuth2Store);
   public
     destructor Destroy; override;
   published
@@ -122,6 +148,10 @@ type
     procedure ResourceGuard;
     procedure Stores;
     procedure OrmUnderLoad;
+    procedure ClientDeletion;
+    procedure RefreshRaceLost;
+    procedure CodeRaceLost;
+    procedure ConsentPage;
   end;
 
 implementation
@@ -201,6 +231,24 @@ begin
   Signature := copy(Jwt, b + 1, maxInt);
 end;
 
+type
+  // to sign any header, as an issuer sharing the key of the server would
+  TJwtSigner = class(TJwtAbstract);
+
+// a JWT of these claims, with this header, signed by Jwt - with a "jti" if
+// they have none, so that a forged token has the defects it was given only
+function SignJwt(Jwt: TJwtAbstract; const Header: RawUtf8;
+  const Claims: array of const): RawUtf8;
+var
+  payload: TDocVariantData;
+begin
+  payload.InitObject(Claims, JSON_FAST);
+  if payload.GetValueIndex('jti') < 0 then
+    payload.AddValue('jti', 'forged');
+  result := BinToBase64uri(Header) + '.' + BinToBase64uri(payload.ToJson);
+  result := result + '.' + TJwtSigner(Jwt).ComputeSignature(result);
+end;
+
 // the number of CRLF separated lines of some headers
 function HeaderLines(const Headers: RawUtf8): integer;
 var
@@ -248,6 +296,46 @@ begin
   fSafe.Lock;
   result := fTokenCount;
   fSafe.UnLock;
+end;
+
+
+{ TOAuth2RacingStore }
+
+function TOAuth2RacingStore.AddGrant(const Grant: TOAuth2Grant): boolean;
+begin
+  if DeleteOnAddGrant <> '' then
+  begin
+    inherited DeleteClient(DeleteOnAddGrant);
+    DeleteOnAddGrant := '';
+  end;
+  result := inherited AddGrant(Grant);
+end;
+
+function TOAuth2RacingStore.ConsumeCode(const Hash, GrantId: RawUtf8;
+  KeepUntil: TUnixTime; out UsedBy: RawUtf8): boolean;
+var
+  first: TThreadMethod;
+begin
+  first := OnConsume;
+  OnConsume := nil;
+  if Assigned(first) then
+    first; // outside of any lock of the store
+  result := inherited ConsumeCode(Hash, GrantId, KeepUntil, UsedBy);
+end;
+
+function TOAuth2RacingStore.RotateRefreshToken(const Hash: RawUtf8;
+  Now: TUnixTime; const Successor: TOAuth2RefreshToken): boolean;
+var
+  other: TOAuth2RefreshToken;
+begin
+  if RotateFirst then
+  begin
+    RotateFirst := false;
+    other := Successor;
+    other.Hash := OAuth2TokenHash(OAuth2RandomToken);
+    inherited RotateRefreshToken(Hash, Now, other); // the winner
+  end;
+  result := inherited RotateRefreshToken(Hash, Now, Successor);
 end;
 
 
@@ -359,6 +447,17 @@ begin
     fRevokeDuringCheck := false;
     fServer.RevokeGrant(GrantId);
   end;
+end;
+
+procedure TTestOAuth2Hardening.WinCodeRace;
+begin
+  CheckEqual(Token(fRaceForm, fRaceWinner), HTTP_SUCCESS, 'the winner');
+end;
+
+procedure TTestOAuth2Hardening.CountGrantRevoked(const GrantId: RawUtf8);
+begin
+  inc(fRevokedCount);
+  fResource.GrantRevoked(GrantId);
 end;
 
 function TTestOAuth2Hardening.NewServerOn(const Store: IOAuth2Store;
@@ -582,8 +681,9 @@ end;
 
 function TTestOAuth2Hardening.Forge(const Claims: array of const): RawUtf8;
 begin
-  // signed by the key of the server: only the claims are hostile
-  result := fServer.Jwt.Compute(Claims);
+  // signed by the key of the server, as an access token: only the claims are
+  // hostile
+  result := SignJwt(fServer.Jwt, '{"alg":"HS256","typ":"at+jwt"}', Claims);
 end;
 
 function TTestOAuth2Hardening.RunThreads(Count: integer;
@@ -633,6 +733,8 @@ begin
     result := r.Status
   else
     result := 0;
+  if Index < length(fRaceBodies) then
+    fRaceBodies[Index] := r.Body; // pre-sized: one slot per thread
 end;
 
 function TTestOAuth2Hardening.WorkApprove(Index: integer): integer;
@@ -845,17 +947,36 @@ var
   r: TOAuth2ServerResponse;
   outcomes: TIntegerDynArray;
   desc, gid: RawUtf8;
-  i, won: integer;
+  i, j, won: integer;
 begin
-  // the servers were created by the caller - RFC 6749 4.1.2, RFC 9700 4.14.2
+  // the servers were created by the caller - RFC 6749 4.1.2, RFC 9700 4.2.1
+  // and 4.14.2
   for i := 1 to 4 do
   begin
     fRaceForm := OAuth2Form(['grant_type', 'authorization_code', 'client_id',
       'public-app', 'code', NewCode('public-app', APP_CB, VERIFIER),
       'redirect_uri', APP_CB, 'code_verifier', VERIFIER]);
+    fRaceBodies := nil;
+    SetLength(fRaceBodies, RACE_THREADS);
     outcomes := RunThreads(RACE_THREADS, WorkPost);
     CheckEqual(CountOf(outcomes, HTTP_SUCCESS), 1, 'one exchange');
     CheckEqual(CountOf(outcomes, HTTP_BADREQUEST), RACE_THREADS - 1);
+    // the losers replayed the code, in parallel: as a replay in sequence, it
+    // revokes the grant of the winner - checked before any other replay
+    t.AccessToken := '';
+    for j := 0 to high(outcomes) do
+      if outcomes[j] = HTTP_SUCCESS then
+        Check(OAuth2ParseTokenJson(fRaceBodies[j], t, desc) = oeNone);
+    fRaceBodies := nil;
+    gid := GrantOf(t.AccessToken);
+    Check(gid <> '', 'the tokens of the winner');
+    Check(not fServer.GrantActive(gid), 'the race revoked the grant');
+    Check(not Server(1).GrantActive(gid), 'on every server');
+    CheckEqual(ord(Bearer(t.AccessToken)), ord(oeInvalidToken), 'guard');
+    Check(Inactive(t.AccessToken), 'introspection');
+    Check(Inactive(t.RefreshToken), 'refresh introspection');
+    CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_BADREQUEST,
+      'refresh');
     // and nothing more afterwards
     CheckEqual(Token(fRaceForm, t), HTTP_BADREQUEST, 'replay after the race');
   end;
@@ -871,6 +992,9 @@ begin
     won := CountOf(outcomes, HTTP_SUCCESS);
     CheckEqual(won, 1, 'one rotation');
     CheckEqual(CountOf(outcomes, HTTP_BADREQUEST), RACE_THREADS - 1);
+    if aGrace = 0 then
+      // the losers reused the token, even those which lost the rotation
+      Check(not fServer.GrantActive(gid), 'the race revoked the grant');
     if aGrace > 0 then
       // the losers were parallel requests of the client: the grant lives
       Check(fServer.GrantActive(gid), 'grace');
@@ -1339,6 +1463,8 @@ begin
   SplitJwt(good, h, p, s);
   json := Base64uriToBin(p);
   Check(PosEx('"scope":"read"', json) > 0, 'payload');
+  // RFC 9068 2.1: an access token says it is one
+  CheckEqual(Base64uriToBin(h), '{"alg":"HS256","typ":"at+jwt"}', 'header');
   // RFC 8725 3.1, 3.2: the algorithm is the one of the server, never "none"
   Add(Head('{"alg":"none","typ":"JWT"}') + '.' + p + '.');
   Add(Head('{"alg":"none","typ":"JWT"}') + '.' + p + '.' + s);
@@ -1351,7 +1477,10 @@ begin
   Add(Head('{"alg":"hs256","typ":"JWT"}') + '.' + p + '.' + s);
   // a modified header: the signature covers it
   Add(Head('{"typ":"JWT","alg":"HS256"}') + '.' + p + '.' + s);
-  Add(Head('{"alg":"HS256","typ":"at+jwt"}') + '.' + p + '.' + s);
+  Add(Head('{"alg":"HS256","typ":"JWT"}') + '.' + p + '.' + s);
+  Add(Head('{"typ":"at+jwt","alg":"HS256"}') + '.' + p + '.' + s);
+  Add(Head('{"alg":"HS256","typ":"application/at+jwt"}') + '.' + p + '.' + s);
+  Add(Head('{"alg":"HS256"}') + '.' + p + '.' + s);
   Add(Head('{"alg":"HS256","typ":"JWT","kid":"../../etc/passwd"}') + '.' + p +
     '.' + s);
   Add(Head('{"alg":"HS256","typ":"JWT","jku":"https://evil.example/k"}') +
@@ -1510,6 +1639,10 @@ begin
   fNow := iat - 61;
   CheckEqual(ord(Bearer(good)), ord(oeInvalidToken), 'iat in the future');
   fNow := iat;
+  // RFC 9068 4, RFC 8725 3.11: signed by the key of the server, with sound
+  // claims, but not typed as an access token - e.g. an ID token, a logout
+  // token or any JWT of another application sharing the key
+  CheckTyp(gid, iat);
   // a resource server never accepts the "none" algorithm, nor claims of its own
   try
     TOAuth2ResourceServer.Create(ISSUER, MCP, TJwtNone.Create([], [], 0), [],
@@ -1519,6 +1652,110 @@ begin
     on E: EOAuth2Server do
       Check(true);
   end;
+end;
+
+procedure TTestOAuth2Hardening.CheckTyp(const GrantId: RawUtf8;
+  Iat: TUnixTime);
+const
+  // the "typ" of the header, as JSON - '' for none
+  REFUSED: array[0..21] of RawUtf8 = (
+    '"typ":"JWT"',
+    '"typ":"jwt"',
+    '',
+    '"typ":""',
+    '"typ":null',
+    '"typ":1',
+    '"typ":["at+jwt"]',
+    '"typ":{"at":"jwt"}',
+    '"typ":"at+jwt "',
+    '"typ":" at+jwt"',
+    '"typ":"at+jwt\u0000"',
+    '"typ":"at+jw"',
+    '"typ":"at+jwtx"',
+    '"typ":"application/jwt"',
+    '"typ":"application/at+jwt+x"',
+    '"typ":"text/at+jwt"',
+    '"typ":"applicationat+jwt"',
+    '"typ":"id_token+jwt"',
+    '"typ":"logout+jwt"',
+    '"TYP":"at+jwt"',
+    '"typ":"at+jwt","typ":"JWT"',
+    '"typ":"JWT","typ":"at+jwt"');
+  // RFC 9068 4: the media type, and its case-insensitive forms
+  ACCEPTED: array[0..3] of RawUtf8 = (
+    'at+jwt',
+    'AT+JWT',
+    'application/at+jwt',
+    'Application/At+Jwt');
+var
+  claims: TDocVariantData;
+  tok, head: RawUtf8;
+  i: PtrInt;
+
+  function Sign(const Header: RawUtf8): RawUtf8;
+  begin
+    result := BinToBase64uri(Header) + '.' + BinToBase64uri(claims.ToJson);
+    result := result + '.' + TJwtSigner(fServer.Jwt).ComputeSignature(result);
+  end;
+
+  procedure CheckRefused(const Token, Why: RawUtf8);
+  begin
+    CheckUtf8(Bearer(Token) = oeInvalidToken, 'guard %', [Why]);
+    CheckUtf8(Inactive(Token), 'introspection %', [Why]);
+    CheckUtf8(Inactive(Token, 'access_token'), 'hint %', [Why]);
+    CheckEqual(PostForm('/oauth/revoke', OAuth2Form(['client_id',
+      'public-app', 'token', Token])).Status, HTTP_SUCCESS);
+  end;
+
+begin
+  claims.InitObject(['iss', ISSUER, 'sub', 'alice', 'aud', MCP, 'client_id',
+    'public-app', 'scope', 'read', 'iat', Iat, 'exp', Iat + 60, 'jti', 'j1',
+    OAUTH2_GRANT_CLAIM, GrantId], JSON_FAST);
+  for i := 0 to high(REFUSED) do
+  begin
+    head := '{"alg":"HS256"';
+    if REFUSED[i] <> '' then
+      head := head + ',' + REFUSED[i];
+    CheckRefused(Sign(head + '}'), REFUSED[i]);
+  end;
+  // the same claims through TJwtAbstract.Compute(), i.e. "typ":"JWT"
+  tok := fServer.Jwt.Compute(['iss', ISSUER, 'sub', 'alice', 'aud', MCP,
+    'client_id', 'public-app', 'scope', 'read', 'iat', Iat, 'exp', Iat + 60,
+    'jti', 'j1', OAUTH2_GRANT_CLAIM, GrantId]);
+  CheckRefused(tok, 'Compute');
+  // a sound "typ", but a header out of the RFC 7515 rules
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt","crit":["exp"]}'), 'crit');
+  CheckRefused(Sign('{"alg":"hs256","typ":"at+jwt"}'), 'alg case');
+  CheckRefused(Sign('{"alg":"HS256","alg":"HS256","typ":"at+jwt"}'), 'two alg');
+  CheckRefused(Sign('{"typ":"at+jwt"}'), 'no alg');
+  CheckRefused(Sign('["HS256","at+jwt"]'), 'not an object');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"'), 'truncated');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}x'), 'trailing text');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"},{}'), 'two objects');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}}'), 'trailing brace');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}'#0'x'), 'trailing zero');
+  // RFC 9068 2.2: "iat" and "jti" are required, as the other claims
+  claims.Delete('jti');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}'), 'no jti');
+  claims.AddValue('jti', '');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}'), 'void jti');
+  claims.AddOrUpdateValue('jti', 'j1');
+  claims.Delete('iat');
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}'), 'no iat');
+  claims.AddValue('iat', 0);
+  CheckRefused(Sign('{"alg":"HS256","typ":"at+jwt"}'), 'iat of 0');
+  claims.AddOrUpdateValue('iat', Iat);
+  // none of them revoked the grant
+  Check(fServer.GrantActive(GrantId), 'nothing revoked');
+  for i := 0 to high(ACCEPTED) do
+  begin
+    tok := Sign('{"alg":"HS256","typ":"' + ACCEPTED[i] + '"}');
+    CheckUtf8(Bearer(tok) = oeNone, 'accepted %', [ACCEPTED[i]]);
+    CheckUtf8(not Inactive(tok), 'active %', [ACCEPTED[i]]);
+  end;
+  // any member order, and other members, are fine once signed
+  CheckEqual(ord(Bearer(Sign('{"typ":"at+jwt","kid":"k1","alg":"HS256"}'))),
+    ord(oeNone), 'order');
 end;
 
 procedure TTestOAuth2Hardening.Requests;
@@ -2549,7 +2786,7 @@ var
   g: TOAuth2Grant;
   rt: TOAuth2RefreshToken;
   r: TOAuth2ServerResponse;
-  state, url, code, h: RawUtf8;
+  state, url, code, h, used: RawUtf8;
   i: PtrInt;
 begin
   NewServer(Store);
@@ -2564,7 +2801,9 @@ begin
     Check(not Store.GetPending(h, p), 'pending');
     Check(not Store.TakePending(h, p));
     Check(not Store.GetCode(h, k), 'code');
-    Check(not Store.ConsumeCode(h, 'g', fNow + 60));
+    Check(not Store.ConsumeCode(h, 'g', fNow + 60, used));
+    CheckEqual(used, '');
+    CheckEqual(length(Store.ClientGrants(h)), 0, 'client grants');
     Check(not Store.GetGrant(h, g), 'grant');
     Check(not Store.RevokeGrant(h));
     Check(not Store.ExtendGrant(h, fNow + 60));
@@ -2743,6 +2982,229 @@ begin
     end;
   end;
   NewServer;
+end;
+
+procedure TTestOAuth2Hardening.CheckClientDeletion(const Store: IOAuth2Store);
+const
+  BASIC = 'basic-app:basic-secret';
+var
+  t1, t2, t3, tc, other, t: TOAuth2TokenResponse;
+  gone: array[0..2] of TOAuth2TokenResponse;
+  revoked, code, pending: RawUtf8;
+  i: PtrInt;
+begin
+  NewServer(Store);
+  fServer.OnGrantRevoked := CountGrantRevoked;
+  // three live grants of basic-app - two codes and client_credentials - one
+  // already revoked, and a grant of another client
+  code := NewCode('basic-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t1, BasicAuth(BASIC)),
+    HTTP_SUCCESS);
+  code := NewCode('basic-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t2, BasicAuth(BASIC)),
+    HTTP_SUCCESS);
+  CheckEqual(Token('grant_type=client_credentials', tc, BasicAuth(BASIC)),
+    HTTP_SUCCESS);
+  code := NewCode('basic-app', APP_CB, VERIFIER);
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t3, BasicAuth(BASIC)),
+    HTTP_SUCCESS);
+  revoked := GrantOf(t3.AccessToken);
+  Check(fServer.RevokeGrant(revoked));
+  Check(NewTokens('public-app', other));
+  gone[0] := t1;
+  gone[1] := t2;
+  gone[2] := tc;
+  // the resource server caches them as active
+  for i := 0 to high(gone) do
+    CheckEqual(ord(Bearer(gone[i].AccessToken)), ord(oeNone), 'before');
+  // a pending authorization and a code of the client, not yet exchanged
+  code := NewCode('basic-app', APP_CB, VERIFIER);
+  CheckEqual(Authorize('basic-app', APP_CB, VERIFIER).Status, HTTP_SUCCESS);
+  pending := fPending.Id;
+  fRevokedCount := 0;
+  Check(fServer.DeleteClient('basic-app'), 'deleted');
+  CheckEqual(fRevokedCount, 3, 'each live grant revoked and notified once');
+  Check(not fServer.DeleteClient('basic-app'), 'deleted once');
+  CheckEqual(fRevokedCount, 3, 'nothing more to revoke');
+  for i := 0 to high(gone) do
+  begin
+    // at once, despite the cache of the resource server
+    CheckEqual(ord(Bearer(gone[i].AccessToken)), ord(oeInvalidToken), 'guard');
+    Check(Inactive(gone[i].AccessToken), 'introspection');
+    Check(not fServer.GrantActive(GrantOf(gone[i].AccessToken)), 'revoked');
+  end;
+  for i := 0 to 1 do
+  begin
+    Check(Inactive(gone[i].RefreshToken), 'refresh introspection');
+    CheckEqual(Refresh('', gone[i].RefreshToken, t, BasicAuth(BASIC)),
+      HTTP_UNAUTHORIZED, 'refresh of a deleted client');
+  end;
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t, BasicAuth(BASIC)),
+    HTTP_UNAUTHORIZED, 'code of a deleted client');
+  CheckEqual(Token('grant_type=client_credentials', t, BasicAuth(BASIC)),
+    HTTP_UNAUTHORIZED, 'client_credentials of a deleted client');
+  // a client registered again with the same identifier gets nothing back
+  fServer.AddClient('basic-app', 'basic-secret', oamSecretBasic,
+    [ogtAuthorizationCode, ogtRefreshToken, ogtClientCredentials], [APP_CB],
+    ['read', 'write'], 'Basic App');
+  for i := 0 to 1 do
+    CheckEqual(Refresh('', gone[i].RefreshToken, t, BasicAuth(BASIC)),
+      HTTP_BADREQUEST, 'refresh after a new registration');
+  // nor what was authorized to the deleted client
+  CheckEqual(Exchange('', code, APP_CB, VERIFIER, t, BasicAuth(BASIC)),
+    HTTP_BADREQUEST, 'code after a new registration');
+  CheckEqual(fServer.ApproveAuthorization(pending, 'alice', 'read'), '',
+    'pending authorization after a new registration');
+  for i := 0 to high(gone) do
+    CheckEqual(ord(Bearer(gone[i].AccessToken)), ord(oeInvalidToken));
+  // the other client is untouched
+  CheckEqual(ord(Bearer(other.AccessToken)), ord(oeNone), 'other client');
+  CheckEqual(Refresh('public-app', other.RefreshToken, t), HTTP_SUCCESS);
+  // an unknown client: nothing to delete, nothing revoked
+  Check(not fServer.DeleteClient('nobody'));
+  Check(not fServer.DeleteClient(''));
+  CheckEqual(fRevokedCount, 3);
+end;
+
+procedure TTestOAuth2Hardening.ClientDeletion;
+var
+  orm: IOAuth2Store;
+  racing: TOAuth2RacingStore;
+  t: TOAuth2TokenResponse;
+  r: TOAuth2ServerResponse;
+  code: RawUtf8;
+begin
+  CheckClientDeletion(TOAuth2MemoryStore.Create);
+  orm := TOAuth2OrmStore.CreateSqlite3;
+  CheckClientDeletion(orm);
+  orm := nil;
+  // deleted after the client authenticated, before its grant is stored: the
+  // grant is revoked, and no token is issued
+  racing := TOAuth2RacingStore.Create;
+  NewServer(racing);
+  racing.DeleteOnAddGrant := 'basic-app';
+  r := PostForm('/oauth/token', 'grant_type=client_credentials',
+    BasicAuth('basic-app:basic-secret'));
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'client_credentials');
+  Check(PosEx('access_token', r.Body) = 0);
+  Check(PosEx('WWW-Authenticate: Basic', r.Headers) > 0, 'Basic challenge');
+  CheckEqual(length(racing.ClientGrants('basic-app')), 0, 'grant revoked');
+  CheckEqual(racing.Grants, 1, 'the grant was stored, then revoked');
+  code := NewCode('public-app', APP_CB, VERIFIER);
+  racing.DeleteOnAddGrant := 'public-app';
+  CheckEqual(Exchange('public-app', code, APP_CB, VERIFIER, t),
+    HTTP_BADREQUEST, 'code');
+  CheckEqual(t.AccessToken, 'invalid_grant');
+  CheckEqual(length(racing.ClientGrants('public-app')), 0, 'grant revoked');
+  CheckEqual(racing.Grants, 2);
+  NewServer;
+end;
+
+procedure TTestOAuth2Hardening.RefreshRaceLost;
+var
+  racing: TOAuth2RacingStore;
+  t, t2: TOAuth2TokenResponse;
+  gid: RawUtf8;
+  grace: integer;
+begin
+  // RFC 9700 4.14.2: a refresh token rotated by a concurrent request while
+  // this one was checking it is reused all the same
+  for grace := 0 to 1 do
+  begin
+    racing := TOAuth2RacingStore.Create;
+    NewServer(racing, grace * 30);
+    Check(NewTokens('public-app', t));
+    gid := GrantOf(t.AccessToken);
+    racing.RotateFirst := true;
+    CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_BADREQUEST,
+      'lost the rotation');
+    Check(not racing.RotateFirst, 'raced');
+    if grace = 0 then
+    begin
+      Check(not fServer.GrantActive(gid), 'reuse revokes the grant');
+      CheckEqual(ord(Bearer(t.AccessToken)), ord(oeInvalidToken));
+    end
+    else
+    begin
+      // within the grace: two parallel refreshes of the same client
+      Check(fServer.GrantActive(gid), 'grace');
+      CheckEqual(ord(Bearer(t.AccessToken)), ord(oeNone));
+    end;
+  end;
+  NewServer;
+end;
+
+procedure TTestOAuth2Hardening.CodeRaceLost;
+var
+  racing: TOAuth2RacingStore;
+  t: TOAuth2TokenResponse;
+  gid: RawUtf8;
+begin
+  // RFC 6749 4.1.2, RFC 9700 4.2.4: the same code, exchanged by a concurrent
+  // request while this one was checking it - a replay all the same
+  racing := TOAuth2RacingStore.Create;
+  NewServer(racing);
+  fServer.OnGrantRevoked := CountGrantRevoked;
+  fRevokedCount := 0;
+  fRaceForm := OAuth2Form(['grant_type', 'authorization_code', 'client_id',
+    'public-app', 'code', NewCode('public-app', APP_CB, VERIFIER),
+    'redirect_uri', APP_CB, 'code_verifier', VERIFIER]);
+  racing.OnConsume := WinCodeRace;
+  CheckEqual(Token(fRaceForm, t), HTTP_BADREQUEST, 'lost the race');
+  CheckEqual(t.AccessToken, 'invalid_grant');
+  Check(not Assigned(racing.OnConsume), 'raced');
+  gid := GrantOf(fRaceWinner.AccessToken);
+  Check(gid <> '', 'the tokens of the winner');
+  Check(not fServer.GrantActive(gid), 'the loser revoked the grant');
+  CheckEqual(fRevokedCount, 1, 'notified once: the grant of the loser was ' +
+    'never used');
+  CheckEqual(ord(Bearer(fRaceWinner.AccessToken)), ord(oeInvalidToken));
+  Check(Inactive(fRaceWinner.AccessToken));
+  CheckEqual(Refresh('public-app', fRaceWinner.RefreshToken, t),
+    HTTP_BADREQUEST, 'refresh');
+  CheckEqual(length(racing.ClientGrants('public-app')), 0, 'no live grant');
+  NewServer;
+end;
+
+procedure TTestOAuth2Hardening.ConsentPage;
+var
+  r: TOAuth2ServerResponse;
+  p, real: TOAuth2PendingAuthorization;
+  id, name, esc: RawUtf8;
+begin
+  NewServer;
+  // another client registers the name of public-app, then a hostile one
+  r := Call('POST', '/oauth/register', '{"redirect_uris":["' + REG_CB +
+    '"],"token_endpoint_auth_method":"none","client_name":"Public App"}',
+    JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_CREATED);
+  id := JsonU(r.Body, 'client_id');
+  CheckEqual(Authorize('public-app', APP_CB, VERIFIER).Status, HTTP_SUCCESS);
+  Check(fServer.GetPendingAuthorization(fPending.Id, real));
+  CheckEqual(Authorize(id, 'http://127.0.0.1:5000/callback', VERIFIER).Status,
+    HTTP_SUCCESS);
+  Check(fServer.GetPendingAuthorization(fPending.Id, p));
+  // the same name: only the redirection host tells them apart
+  CheckEqual(p.ClientName, real.ClientName, 'a copied name');
+  CheckEqual(p.RedirectUri, 'http://127.0.0.1:5000/callback',
+    'the validated redirect URI');
+  CheckEqual(OAuth2RedirectHost(p.RedirectUri), '127.0.0.1');
+  CheckEqual(OAuth2RedirectHost(real.RedirectUri), 'app.example.com');
+  CheckEqual(fPending.RedirectUri, p.RedirectUri, 'given to OnAuthorize');
+  // the name is given back as the client wrote it: the page escapes it
+  name := '<img src=x onerror=alert(1)>"''&amp;';
+  r := Call('POST', '/oauth/register', JsonEncode(['redirect_uris',
+    _ArrFast([REG_CB]), 'token_endpoint_auth_method', 'none', 'client_name',
+    name]), JSON_CONTENT_TYPE);
+  CheckEqual(r.Status, HTTP_CREATED);
+  id := JsonU(r.Body, 'client_id');
+  CheckEqual(Authorize(id, REG_CB, VERIFIER).Status, HTTP_SUCCESS);
+  Check(fServer.GetPendingAuthorization(fPending.Id, p));
+  CheckEqual(p.ClientName, name, 'not escaped by the server');
+  esc := HtmlEscape(p.ClientName);
+  Check(PosExChar('<', esc) + PosExChar('>', esc) + PosExChar('"', esc) = 0,
+    'escaped by the page');
+  CheckEqual(OAuth2RedirectHost(p.RedirectUri), '127.0.0.1');
 end;
 
 end.

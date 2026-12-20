@@ -213,7 +213,7 @@ type
     fCreatedAt: TUnixTime;
     fRevoked: boolean;
   public
-    /// create the ClientId index, for Purge()
+    /// create the ClientId index, for Purge() and ClientGrants()
     class procedure InitializeTable(const Server: IRestOrmServer;
       const FieldName: RawUtf8; Options: TOrmInitializeTableOptions); override;
     /// set all fields from the record
@@ -289,7 +289,8 @@ type
     property Target: RawUtf8 index 255
       read fTarget write fTarget stored AS_UNIQUE;
     /// a value unique to the claiming call, so that it only removes its own
-    // claim when it fails
+    // claim when it fails - the GrantId of ConsumeCode(), so that the calls
+    // which lose the code know its grant
     property Owner: RawUtf8 index 255
       read fOwner write fOwner;
   end;
@@ -370,6 +371,8 @@ type
     /// commit the transaction if Success, roll it back otherwise
     // - returns true if committed
     function TransactionEnd(Success: boolean): boolean; virtual;
+    procedure DeleteOfClient(Table: TOrmClass; const ClientId, Where: RawUtf8;
+      const Params: array of const);
     procedure PurgeCodes(Now: TUnixTime);
     procedure PurgeClients(Now, IdleClientsBefore: TUnixTime);
   public
@@ -397,6 +400,7 @@ type
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
     function DeleteClient(const ClientId: RawUtf8): boolean;
+    function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     function AddPending(const Pending: TOAuth2PendingAuthorization): boolean;
     function GetPending(const Id: RawUtf8;
@@ -405,8 +409,11 @@ type
       out Pending: TOAuth2PendingAuthorization): boolean;
     function AddCode(const Code: TOAuth2Code): boolean;
     function GetCode(const Hash: RawUtf8; out Code: TOAuth2Code): boolean;
-    function ConsumeCode(const Hash, GrantId: RawUtf8;
-      KeepUntil: TUnixTime): boolean;
+    /// mark a code as used, as IOAuth2Store.ConsumeCode
+    // - the claim of the code is owned by GrantId: a call which loses the race
+    // in another process, before the winner wrote the code, reads it there
+    function ConsumeCode(const Hash, GrantId: RawUtf8; KeepUntil: TUnixTime;
+      out UsedBy: RawUtf8): boolean;
     function AddGrant(const Grant: TOAuth2Grant): boolean;
     function GetGrant(const Id: RawUtf8; out Grant: TOAuth2Grant): boolean;
     function ExtendGrant(const Id: RawUtf8; ExpiresAt: TUnixTime): boolean;
@@ -828,6 +835,24 @@ begin
   end;
 end;
 
+procedure TOAuth2OrmStore.DeleteOfClient(Table: TOrmClass;
+  const ClientId, Where: RawUtf8; const Params: array of const);
+var
+  t: TOrmTable;
+  row: PtrInt;
+begin
+  // the exact comparison protects from a case-insensitive collation
+  t := fOrm.MultiFieldValues(Table, 'ID,ClientId', Where, Params);
+  if t <> nil then
+    try
+      for row := 1 to t.RowCount do
+        if t.GetU(row, 1) = ClientId then
+          fOrm.Delete(Table, t.GetAsInt64(row, 0));
+    finally
+      t.Free;
+    end;
+end;
+
 function TOAuth2OrmStore.DeleteClient(const ClientId: RawUtf8): boolean;
 var
   c: TOrmOAuth2Client;
@@ -837,9 +862,44 @@ begin
   try
     result := RetrieveBy(c, 'ClientId', ClientId) and
               fOrm.Delete(TOrmOAuth2Client, c.IDValue);
+    // its pending authorizations and unused codes: never for a client
+    // registered again with the same identifier
+    if ClientId <> '' then
+    begin
+      DeleteOfClient(TOrmOAuth2Pending, ClientId, 'ClientId=?', [ClientId]);
+      DeleteOfClient(TOrmOAuth2Code, ClientId, 'ClientId=? and GrantId=?',
+        [ClientId, '']);
+    end;
   finally
     fSafe.WriteUnLock;
     c.Free;
+  end;
+end;
+
+function TOAuth2OrmStore.ClientGrants(
+  const ClientId: RawUtf8): TRawUtf8DynArray;
+var
+  g: TOrmOAuth2Grant;
+begin
+  result := nil;
+  if ClientId = '' then
+    exit;
+  fSafe.ReadLock;
+  try
+    // the ClientId index of TOrmOAuth2Grant serves this query
+    g := TOrmOAuth2Grant.CreateAndFillPrepare(fOrm, 'ClientId=?', [ClientId],
+      'Ident,ClientId,Revoked');
+    try
+      while g.FillOne do
+        // the exact comparison protects from a case-insensitive collation
+        if (g.ClientId = ClientId) and
+           not g.Revoked then
+          AddRawUtf8(result, g.Ident);
+    finally
+      g.Free;
+    end;
+  finally
+    fSafe.ReadUnLock;
   end;
 end;
 
@@ -961,11 +1021,11 @@ begin
 end;
 
 function TOAuth2OrmStore.ConsumeCode(const Hash, GrantId: RawUtf8;
-  KeepUntil: TUnixTime): boolean;
+  KeepUntil: TUnixTime; out UsedBy: RawUtf8): boolean;
 var
   c: TOrmOAuth2Code;
+  k: TOrmOAuth2Claim;
   expires, previous: TUnixTime;
-  owner: RawUtf8;
   claimed: boolean;
 begin
   result := false;
@@ -974,8 +1034,10 @@ begin
   c := TOrmOAuth2Code.Create;
   fSafe.WriteLock;
   try
-    if not RetrieveBy(c, 'Hash', Hash) or
-       (c.GrantId <> '') or
+    if not RetrieveBy(c, 'Hash', Hash) then
+      exit;
+    UsedBy := c.GrantId;
+    if (UsedBy <> '') or
        not TransactionBegin then
       exit;
     // the claim outlives the code: an unused but claimed code (after a crash
@@ -986,23 +1048,40 @@ begin
       expires := KeepUntil;
     c.GrantId := GrantId;
     c.ExpiresAt := KeepUntil;
-    owner := OAuth2RandomToken(16);
     claimed := false;
     try
-      claimed := Claim(CLAIM_CODE + Hash, owner, expires);
+      // owned by GrantId - unique to this call - which the losers read below
+      claimed := Claim(CLAIM_CODE + Hash, GrantId, expires);
       result := claimed and
                 fOrm.Update(c, 'GrantId,ExpiresAt');
     finally
       result := TransactionEnd(result);
       if claimed and
          not result and
-         StillClaimed(CLAIM_CODE + Hash, owner) then
+         StillClaimed(CLAIM_CODE + Hash, GrantId) then
       begin
         // no true transaction: restore the code as unused, then unclaim
         c.GrantId := '';
         c.ExpiresAt := previous;
         fOrm.Update(c, 'GrantId,ExpiresAt');
-        Unclaim(CLAIM_CODE + Hash, owner);
+        Unclaim(CLAIM_CODE + Hash, GrantId);
+      end;
+    end;
+    if claimed then
+      exit;
+    // lost to another call, maybe of another process: its grant is in the
+    // code once written, and in its claim from the start
+    if RetrieveBy(c, 'Hash', Hash) and
+       (c.GrantId <> '') then
+      UsedBy := c.GrantId
+    else
+    begin
+      k := TOrmOAuth2Claim.Create;
+      try
+        if RetrieveBy(k, 'Target', CLAIM_CODE + Hash) then
+          UsedBy := k.Owner;
+      finally
+        k.Free;
       end;
     end;
   finally
