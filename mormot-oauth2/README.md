@@ -44,6 +44,26 @@ end;
 ```
 `MyLoginAndConsent` receives the validated pending request. It renders a page, then calls `ApproveAuthorization(Pending.Id, Subject, Scope)` or `DenyAuthorization(Pending.Id)`, and redirects the browser to the URL they return.
 
+## Persistent store
+`mormot.ext.oauth2.server.orm` keeps clients, grants and tokens across restarts. `TOAuth2OrmStore` implements `IOAuth2Store` over any `IRestOrm`: SQLite3, external SQL or MongoDB.
+```pascal
+uses
+  mormot.db.raw.sqlite3.static, // or any other SQLite3 engine
+  mormot.ext.oauth2.server, mormot.ext.oauth2.server.orm;
+
+var
+  store: IOAuth2Store;
+...
+  // its own TRestServerDB on a SQLite3 file
+  store := TOAuth2OrmStore.CreateSqlite3('oauth2.db3');
+  // or your own ORM, whose model includes OAuth2OrmClasses
+  // store := TOAuth2OrmStore.Create(MyRestServer.Orm);
+  oauth := TOAuth2Server.Create(settings, OAuth2JwtHS256(MySigningSecret), store);
+```
+- Only hashes of codes, refresh tokens and client secrets are stored.
+- A code, a pending request or a refresh token is used once, even when several processes share the database. Each use inserts a claim row under a unique index, so exactly one caller wins.
+- A refresh token rotation runs in one transaction, and stores the new token before it marks the old one as used.
+
 ## Client quick start
 ```pascal
 uses
@@ -86,7 +106,7 @@ The two demos work together: start the server, then run `oauth2.client.demo http
 `test/oauth2.tests.dpr` covers the core, client and server units. It also runs an end-to-end test of the client against the server over HTTP. Every test server listens on `127.0.0.1` only.
 
 ## Not included
-DPoP, `private_key_jwt`, an ORM store and OpenID Connect `id_token`.
+DPoP, `private_key_jwt` and OpenID Connect `id_token`.
 
 ## Tested compilers (2026-12-20)
 - Delphi 13.2 Florence (Win64)
