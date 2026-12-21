@@ -62,6 +62,7 @@ type
     procedure AuthorizationResponse;
     procedure CodeExchange;
     procedure RefreshAndRevocation;
+    procedure Introspection;
     procedure Discovery;
     procedure Registration;
     procedure TokenHolder;
@@ -139,6 +140,7 @@ begin
   result.AuthorizationEndpoint := ISSUER + '/authorize';
   result.TokenEndpoint := ISSUER + '/token';
   result.RevocationEndpoint := ISSUER + '/revoke';
+  result.IntrospectionEndpoint := ISSUER + '/introspect';
   result.RegistrationEndpoint := ISSUER + '/register';
   result.RedirectUri := 'http://127.0.0.1:4242/callback';
   result.Scope := 'read write';
@@ -580,6 +582,128 @@ begin
     except
       on E: EOAuth2 do
         CheckError(E, oeUnsupportedTokenType, '', 400);
+    end;
+  finally
+    client.Free;
+  end;
+end;
+
+procedure TTestOAuth2Client.Introspection;
+var
+  client: TOAuth2Client;
+  i: TOAuth2Introspection;
+  body: RawUtf8;
+  n: integer;
+begin
+  client := NewClient('secret');
+  try
+    // request body, endpoint and client_secret_basic authentication
+    fFake.Push(200, '{"active":true,"scope":"read write","client_id":"app",' +
+      '"sub":"alice","aud":"https://api.example.com/","iss":' +
+      '"https://as.example.com","exp":2000003600,"iat":2000000000,' +
+      '"token_type":"Bearer","jti":"j1","extension":{"a":1}}');
+    i := client.Introspect('at1', 'access_token');
+    CheckEqual(fFake.Methods[0], 'POST');
+    CheckEqual(fFake.Urls[0], ISSUER + '/introspect');
+    CheckEqual(fFake.ContentTypes[0], 'application/x-www-form-urlencoded');
+    body := fFake.Bodies[0];
+    CheckEqual(OAuth2FormValue(body, 'token'), 'at1');
+    CheckEqual(OAuth2FormValue(body, 'token_type_hint'), 'access_token');
+    CheckEqual(OAuth2FormValue(body, 'client_secret'), '');
+    CheckEqual(fFake.Headers[0], 'Authorization: Basic ' +
+      BinToBase64(UrlEncode('my app') + ':secret'));
+    // decoding
+    Check(i.Active);
+    CheckEqual(i.Scope, 'read write');
+    CheckEqual(i.ClientId, 'app');
+    CheckEqual(i.Subject, 'alice');
+    CheckEqual(RawUtf8ArrayToCsv(i.Audience), 'https://api.example.com/');
+    CheckEqual(i.Issuer, ISSUER);
+    CheckEqual(i.ExpiresAt, 2000003600);
+    CheckEqual(i.IssuedAt, 2000000000);
+    CheckEqual(i.TokenType, 'Bearer');
+    CheckEqual(i.Jti, 'j1');
+    // "aud" as an array, no hint
+    fFake.Push(200, '{"active":true,"aud":["a","b",3]}');
+    i := client.Introspect('rt1');
+    CheckEqual(OAuth2FormValue(fFake.Bodies[1], 'token_type_hint'), '');
+    Check(i.Active);
+    CheckEqual(RawUtf8ArrayToCsv(i.Audience), 'a,b');
+    CheckEqual(i.TokenType, '');
+    CheckEqual(i.ExpiresAt, 0);
+    // an inactive token: nothing else is kept
+    fFake.Push(200, '{"active":false,"sub":"alice","scope":"read"}');
+    i := client.Introspect('at2');
+    Check(not i.Active);
+    CheckEqual(i.Subject, '');
+    CheckEqual(i.Scope, '');
+    Check(i.Audience = nil);
+    // an empty token is never sent
+    i := client.Introspect('');
+    Check(not i.Active);
+    CheckEqual(fFake.Count, 3);
+    // "active" must be a JSON boolean
+    fFake.Push(200, '{"active":"true","sub":"alice"}');
+    fFake.Push(200, '{"sub":"alice"}');
+    fFake.Push(200, 'not json');
+    fFake.Push(200, '[true]');
+    fFake.Push(200, '{"ACTIVE":true,"sub":"alice"}'); // case-sensitive names
+    for n := 1 to 5 do
+      try
+        client.Introspect('at3');
+        Check(false, 'invalid response');
+      except
+        on E: EOAuth2 do
+          CheckError(E, oeServerError, 'invalid introspection response', 200);
+      end;
+    // only JSON strings are decoded, with their exact (case-sensitive) name
+    fFake.Push(200, '{"active":true,"SUB":"mallory","sub":"alice",' +
+      '"Scope":"admin","scope":7,"aud":123,"token_type":true}');
+    i := client.Introspect('at3');
+    Check(i.Active);
+    CheckEqual(i.Subject, 'alice');
+    CheckEqual(i.Scope, '');
+    CheckEqual(i.TokenType, '');
+    Check(i.Audience = nil, 'numeric aud');
+    fFake.Push(200, '{"active":true,"aud":[]}');
+    Check(client.Introspect('at3').Audience = nil, 'empty aud');
+    fFake.Push(200, '{"active":true,"aud":{"a":"b"}}');
+    Check(client.Introspect('at3').Audience = nil, 'object aud');
+    fFake.Push(200, '{"active":true,"aud":true,"AUD":"x"}');
+    Check(client.Introspect('at3').Audience = nil, 'boolean aud');
+    // server errors
+    fFake.Push(401, '{"error":"invalid_client"}');
+    try
+      client.Introspect('at3');
+      Check(false, '401');
+    except
+      on E: EOAuth2 do
+        CheckError(E, oeInvalidClient, '', 401);
+    end;
+    // the introspection endpoint has its own authentication methods
+    client.ApplyMetadata(ISSUER, '{"issuer":"https://as.example.com",' +
+      '"token_endpoint":"https://as.example.com/token",' +
+      '"introspection_endpoint":"https://as.example.com/oauth/introspect",' +
+      '"introspection_endpoint_auth_methods_supported":["client_secret_post"]}');
+    CheckEqual(client.Config.IntrospectionEndpoint,
+      ISSUER + '/oauth/introspect');
+    fFake.Push(200, '{"active":false}');
+    client.Introspect('at4');
+    CheckEqual(fFake.Urls[high(fFake.Urls)], ISSUER + '/oauth/introspect');
+    CheckEqual(fFake.Headers[high(fFake.Headers)], '');
+    body := fFake.Bodies[high(fFake.Bodies)];
+    CheckEqual(OAuth2FormValue(body, 'client_id'), 'my app');
+    CheckEqual(OAuth2FormValue(body, 'client_secret'), 'secret');
+    // no introspection endpoint in the metadata
+    client.ApplyMetadata(ISSUER, '{"issuer":"https://as.example.com",' +
+      '"token_endpoint":"https://as.example.com/token"}');
+    CheckEqual(client.Config.IntrospectionEndpoint, '');
+    try
+      client.Introspect('at5');
+      Check(false, 'no endpoint');
+    except
+      on E: EOAuth2 do
+        CheckError(E, oeInvalidRequest, 'no introspection endpoint');
     end;
   finally
     client.Free;

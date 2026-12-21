@@ -4,9 +4,9 @@ unit mormot.ext.oauth2.server;
 // OAuth 2.1 authorization server, and resource server helpers - pure mORMot 2
 // - authorization code flow with mandatory PKCE S256 (RFC 7636), refresh
 // token rotation with reuse detection (RFC 9700), client authentication none,
-// client_secret_basic or client_secret_post, RFC 7009 revocation, RFC 7591
-// dynamic client registration, RFC 8414 metadata, RFC 8707 resource
-// indicators, RFC 9207 "iss" authorization response parameter
+// client_secret_basic or client_secret_post, RFC 7009 revocation, RFC 7662
+// introspection, RFC 7591 dynamic client registration, RFC 8414 metadata,
+// RFC 8707 resource indicators, RFC 9207 "iss" authorization response parameter
 // - JWT access tokens signed by any mORMot TJwtAbstract (HS256 by default),
 // verified on the resource side with the RFC 6750 / RFC 9728 challenge and
 // the RFC 9728 protected resource metadata
@@ -75,6 +75,13 @@ const
   // - so that a revoked grant invalidates its access tokens at once
   OAUTH2_GRANT_CLAIM = 'gid';
 
+  /// the RFC 9068 2.1 "typ" header of the JWT access tokens
+  // - RFC 9068 4 / RFC 8725 3.11: TOAuth2ResourceServer and the introspection
+  // endpoint refuse any other "typ" - compared case-insensitively, also as
+  // 'application/at+jwt' - so that no other JWT signed with the same key, nor
+  // a JWT without "typ", is ever taken for an access token
+  OAUTH2_JWT_TYP = 'at+jwt';
+
 type
   /// a client of the authorization server, as stored
   TOAuth2ClientInfo = record
@@ -110,8 +117,11 @@ type
     /// the client which asked
     ClientId: RawUtf8;
     /// the client name, for the consent page
+    // - chosen by the client itself (RFC 7591): HTML-escape it, and show the
+    // OAuth2RedirectHost(RedirectUri) next to it, since another client may
+    // register the very same name
     ClientName: RawUtf8;
-    /// the validated redirect URI
+    /// the validated redirect URI, where the code (or the error) will be sent
     RedirectUri: RawUtf8;
     /// the "state" of the client, echoed in the authorization response
     State: RawUtf8;
@@ -195,15 +205,25 @@ type
   // - every method shall be thread-safe; Consume*() and TakePending() shall be
   // atomic, since they enforce the single use of codes and refresh tokens
   // - only hashes of codes, refresh tokens and secrets are ever stored
+  // - its GUID changes with its methods: a store compiled against another
+  // version is never mistaken for this one
   IOAuth2Store = interface
-    ['{6E3F4B1A-8C2D-4E7F-9A51-3B0C7D2E8F14}']
+    ['{2454D35F-9275-4C8E-8794-6CD58651DF5F}']
     /// add a new client - false if its ClientId already exists
     function AddClient(const Client: TOAuth2ClientInfo): boolean;
     /// retrieve a client from its ClientId
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
     /// delete a client - false if unknown
+    // - also deletes its pending authorizations and its unused codes, even if
+    // the client is unknown: none of them is ever served to a client
+    // registered again with the same ClientId
+    // - its grants stay, and the used codes which detect their replay:
+    // TOAuth2Server.DeleteClient() also revokes the grants
     function DeleteClient(const ClientId: RawUtf8): boolean;
+    /// the Id of the grants of a client which are not revoked, expired or not
+    // - as used by TOAuth2Server.DeleteClient()
+    function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
     /// set the UsedAt time of a client
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     /// add a new pending authorization
@@ -220,10 +240,15 @@ type
     function GetCode(const Hash: RawUtf8; out Code: TOAuth2Code): boolean;
     /// mark a code as used by GrantId, keeping it until KeepUntil - false if
     // unknown or already used (atomic)
+    // - on false, UsedBy is the GrantId the code is bound to, whether it was
+    // used before or by a concurrent call which won, even in another process -
+    // '' if unknown or not used, so that the caller revokes that grant (RFC
+    // 6749 4.1.2): a replay which loses a race is a replay all the same
     // - Purge() keeps a used code beyond KeepUntil while its grant is not
     // expired, to detect its replay as long as the grant lives
-    function ConsumeCode(const Hash, GrantId: RawUtf8;
-      KeepUntil: TUnixTime): boolean;
+    // - GrantId = '' is refused: it marks an unused code
+    function ConsumeCode(const Hash, GrantId: RawUtf8; KeepUntil: TUnixTime;
+      out UsedBy: RawUtf8): boolean;
     /// add a new grant
     function AddGrant(const Grant: TOAuth2Grant): boolean;
     /// retrieve a grant from its identifier
@@ -276,6 +301,7 @@ type
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
     function DeleteClient(const ClientId: RawUtf8): boolean;
+    function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     function AddPending(const Pending: TOAuth2PendingAuthorization): boolean;
     function GetPending(const Id: RawUtf8;
@@ -284,8 +310,8 @@ type
       out Pending: TOAuth2PendingAuthorization): boolean;
     function AddCode(const Code: TOAuth2Code): boolean;
     function GetCode(const Hash: RawUtf8; out Code: TOAuth2Code): boolean;
-    function ConsumeCode(const Hash, GrantId: RawUtf8;
-      KeepUntil: TUnixTime): boolean;
+    function ConsumeCode(const Hash, GrantId: RawUtf8; KeepUntil: TUnixTime;
+      out UsedBy: RawUtf8): boolean;
     function AddGrant(const Grant: TOAuth2Grant): boolean;
     function GetGrant(const Id: RawUtf8; out Grant: TOAuth2Grant): boolean;
     function ExtendGrant(const Id: RawUtf8; ExpiresAt: TUnixTime): boolean;
@@ -437,8 +463,9 @@ type
     /// finalize the instance
     destructor Destroy; override;
     /// verify an 'Authorization: Bearer ...' header value
-    // - returns oeNone and fills aToken if the token is correctly signed, not
-    // expired, issued by the expected issuer for this resource, of an active
+    // - returns oeNone and fills aToken if the token is correctly signed with
+    // the OAUTH2_JWT_TYP "typ" header, not expired, issued by the expected
+    // issuer for this resource, of an active
     // grant (if OnGrantActive is set) and with all aRequiredScopes
     // - returns oeInvalidRequest if there is no bearer token, oeInvalidToken
     // or oeInsufficientScope
@@ -535,6 +562,11 @@ type
     /// accept the client_credentials grant, for confidential clients
     // registered for it by AddClient() - default false
     ClientCredentials: boolean;
+    /// the client_id of the confidential clients allowed to call the RFC 7662
+    // introspection endpoint, e.g. resource servers running in another process
+    // - nil (default) disables the endpoint, which is then absent from the
+    // metadata and answers 404
+    IntrospectionClients: TRawUtf8DynArray;
   end;
 
   TOAuth2Server = class;
@@ -556,10 +588,16 @@ type
   /// event notified when a grant is revoked
   TOnOAuth2GrantRevoked = procedure(const GrantId: RawUtf8) of object;
 
+  /// event of TOAuth2Server.OnIntrospectAudience: may the introspection client
+  // CallerId see the tokens whose audience (RFC 8707 resource) is Audience?
+  TOnOAuth2IntrospectAudience = function(const CallerId,
+    Audience: RawUtf8): boolean of object;
+
   /// OAuth 2.1 authorization server
   // - endpoints: RFC 8414 metadata, authorize (code flow with PKCE S256 only),
   // token (authorization_code, refresh_token, optional client_credentials),
-  // RFC 7009 revoke and optional RFC 7591 register
+  // RFC 7009 revoke, optional RFC 7662 introspect and optional RFC 7591
+  // register
   // - transport agnostic: Process() takes a TOAuth2ServerRequest, Request()
   // is the glue for any mORMot 2 HTTP server
   // - thread-safe: its settings are read-only once created, the store is
@@ -569,12 +607,15 @@ type
     fSettings: TOAuth2ServerSettings;
     fStore: IOAuth2Store;
     fJwt: TJwtAbstract;
+    fJwtHeader: RawUtf8;
     fClock: TOnOAuth2Clock;
     fOnAuthorize: TOnOAuth2Authorize;
     fOnGrantRevoked: TOnOAuth2GrantRevoked;
+    fOnIntrospectAudience: TOnOAuth2IntrospectAudience;
     fLog: TSynLogClass;
     fIssuer: RawUtf8;
-    fAuthorizePath, fTokenPath, fRevokePath, fRegisterPath: RawUtf8;
+    fAuthorizePath, fTokenPath, fRevokePath, fRegisterPath,
+      fIntrospectPath: RawUtf8;
     fMetadataPaths: TRawUtf8DynArray;
     fMetadata: RawUtf8;
     fNextPurge: TUnixTime;
@@ -613,11 +654,17 @@ type
     function TokenFromClient(const Client: TOAuth2ClientInfo;
       const Scope, Resource: RawUtf8;
       out Token: TOAuth2TokenResponse; out Description: RawUtf8): TOAuth2Error;
+    function IntrospectAllowed(const CallerId, Audience: RawUtf8): boolean;
+    function IntrospectAccess(const CallerId, Token: RawUtf8;
+      Now: TUnixTime): RawUtf8;
+    function IntrospectRefresh(const CallerId, Token: RawUtf8;
+      Now: TUnixTime): RawUtf8;
   public
     /// initialize the server
     // - aJwt signs the access tokens and is owned by the server: create it
     // with no claim, e.g. OAuth2JwtHS256() - the server sets "iss", "sub",
-    // "aud", "exp", "iat" and "jti" itself, following its Clock
+    // "aud", "exp", "iat" and "jti" itself, following its Clock, and signs
+    // them with the RFC 9068 OAUTH2_JWT_TYP header
     // - aStore is a TOAuth2MemoryStore if nil
     // - raise EOAuth2Server on invalid settings
     constructor Create(const aSettings: TOAuth2ServerSettings;
@@ -635,6 +682,12 @@ type
       aAuthMethod: TOAuth2AuthMethod; aGrantTypes: TOAuth2GrantTypes;
       const aRedirectUris, aScopes: array of RawUtf8;
       const aName: RawUtf8 = '');
+    /// delete a client, static or dynamic, and revoke all its grants
+    // - OnGrantRevoked is called for each grant: its access tokens are refused
+    // at once, and its refresh tokens and codes give nothing more
+    // - returns false if aClientId was unknown - its grants, if any, are
+    // revoked all the same
+    function DeleteClient(const aClientId: RawUtf8): boolean;
     /// process an HTTP request of one of the endpoints of this server
     // - returns false, leaving aResponse void, if aRequest.Path is not one of
     // the paths of this server, so that the caller may process it
@@ -660,6 +713,17 @@ type
     /// the RFC 7009 revocation endpoint (POST)
     // - a refresh token or an access token revokes its whole grant
     procedure RevokeEndpoint(const aRequest: TOAuth2ServerRequest;
+      out aResponse: TOAuth2ServerResponse);
+    /// the RFC 7662 introspection endpoint (POST), if Settings.
+    // IntrospectionClients is set
+    // - the caller authenticates as on the token endpoint, and must be a
+    // confidential client listed in Settings.IntrospectionClients
+    // - an active access token answers "token_type":"Bearer", an active
+    // refresh token has no "token_type"; any other token answers
+    // {"active":false} only, whatever the reason
+    // - RFC 7662 4: a token for a resource the caller may not see, as
+    // decided by OnIntrospectAudience, is answered as inactive
+    procedure IntrospectEndpoint(const aRequest: TOAuth2ServerRequest;
       out aResponse: TOAuth2ServerResponse);
     /// the RFC 7591 dynamic client registration endpoint (POST)
     procedure RegisterEndpoint(const aRequest: TOAuth2ServerRequest;
@@ -723,6 +787,8 @@ type
       read fRevokePath;
     property RegisterPath: RawUtf8
       read fRegisterPath;
+    property IntrospectPath: RawUtf8
+      read fIntrospectPath;
     /// the paths of the RFC 8414 metadata document
     property MetadataPaths: TRawUtf8DynArray
       read fMetadataPaths;
@@ -734,10 +800,17 @@ type
     /// called by the authorization endpoint for each valid request
     property OnAuthorize: TOnOAuth2Authorize
       read fOnAuthorize write fOnAuthorize;
-    /// called once a grant is revoked (replay, reuse, revocation endpoint or
-    // RevokeGrant), e.g. TOAuth2ResourceServer.GrantRevoked
+    /// called once a grant is revoked (replay, reuse, revocation endpoint,
+    // RevokeGrant or DeleteClient), e.g. TOAuth2ResourceServer.GrantRevoked
     property OnGrantRevoked: TOnOAuth2GrantRevoked
       read fOnGrantRevoked write fOnGrantRevoked;
+    /// decide which audiences each client of Settings.IntrospectionClients
+    // may introspect, e.g. only the resource served by that client
+    // - nil (default) lets every introspection client see the tokens of all
+    // Settings.Resources: assign it as soon as these clients serve different
+    // resources (RFC 7662 4)
+    property OnIntrospectAudience: TOnOAuth2IntrospectAudience
+      read fOnIntrospectAudience write fOnIntrospectAudience;
     /// the log class - TSynLog by default
     property Log: TSynLogClass
       read fLog write fLog;
@@ -754,6 +827,9 @@ function OAuth2JwtHS256(const Secret: RawUtf8 = ''): TJwtAbstract;
 
 
 implementation
+
+uses
+  mormot.core.datetime; // TValuePUtf8Char
 
 
 { ************ Shared helpers }
@@ -785,7 +861,8 @@ type
     opState,
     opCodeChallenge,
     opCodeChallengeMethod,
-    opToken);
+    opToken,
+    opTokenTypeHint);
   TOAuth2Params = array[TOAuth2Param] of RawUtf8;
   TOAuth2ParamSet = set of TOAuth2Param;
 
@@ -804,7 +881,8 @@ const
     'state',
     'code_challenge',
     'code_challenge_method',
-    'token');
+    'token',
+    'token_type_hint');
 
 // decode the known parameters of a form or query in one pass
 // - RFC 6749 3.1/3.2: a parameter sent twice is reported in Duplicated
@@ -831,7 +909,7 @@ begin
       inc(eq);
     if eq > p then
     begin
-      name := UrlDecode(copy(Form, p, eq - p));
+      name := OAuth2FormDecode(copy(Form, p, eq - p));
       for i := low(i) to high(i) do
         if OAUTH2_PARAM[i] = name then
         begin
@@ -841,7 +919,7 @@ begin
           begin
             include(seen, i);
             if eq < e then
-              Values[i] := UrlDecode(copy(Form, eq + 1, e - eq - 1));
+              Values[i] := OAuth2FormDecode(copy(Form, eq + 1, e - eq - 1));
           end;
           break;
         end;
@@ -862,6 +940,21 @@ begin
     if not (Challenge[i] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_']) then
       exit;
   result := true;
+end;
+
+// the value of the Authorization header, '' if there is none
+// - RFC 9110 5.3, 11.6.2: Authorization is not a list - sent twice, it is two
+// credentials which another party may read in another order: false
+function GetAuthorization(const Headers: RawUtf8; out Value: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+begin
+  FindNameValue(Headers, 'AUTHORIZATION:', Value);
+  p := FindNameValue(pointer(Headers), 'AUTHORIZATION:');
+  result := (p = nil) or
+            (FindNameValue(p, 'AUTHORIZATION:') = nil);
+  if not result then
+    Value := '';
 end;
 
 function HasControlChar(const Text: RawUtf8): boolean;
@@ -1002,7 +1095,82 @@ begin
   result := true;
 end;
 
-// verify the signature and the registered claims of an access token
+type
+  // TJwtAbstract.Compute/Verify only know their own "typ":"JWT" header: its
+  // protected methods sign and verify the RFC 9068 one, without changing it
+  TJwtAbstractAccess = class(TJwtAbstract);
+
+// the base64url header of the access tokens signed by Jwt, with its '.'
+function AccessTokenHeader(Jwt: TJwtAbstract): RawUtf8;
+begin
+  result := BinToBase64Uri(FormatUtf8('{"alg":"%","typ":"%"}',
+    [Jwt.Algorithm, OAUTH2_JWT_TYP])) + '.';
+end;
+
+// RFC 9068 2.1, 4 / RFC 8725 3.11: verify an access token as Jwt.Verify() does,
+// but with an "alg" of Jwt and a "typ" of OAUTH2_JWT_TYP in its header
+function VerifyAccessToken(Jwt: TJwtAbstract; const Token: RawUtf8;
+  out Content: TJwtContent): boolean;
+var
+  h, p, i, j: PtrInt;
+  head: TDocVariantData;
+  bin: RawByteString;
+  alg, typ: RawUtf8;
+  signed: TValuePUtf8Char;
+  eoo: AnsiChar;
+begin
+  result := false;
+  RecordZero(@Content, TypeInfo(TJwtContent));
+  Content.result := jwtWrongFormat;
+  if length(Token) > JWT_MAXSIZE then
+    exit;
+  h := PosExChar('.', Token);
+  if h <= 1 then
+    exit;
+  p := PosEx('.', Token, h + 1);
+  if p = 0 then
+    exit;
+  // the header: a JSON object with unique, case-sensitive names, no "crit"
+  // (RFC 7515 4.1.11) - its "typ" is case-insensitive (RFC 7515 4.1.9)
+  Content.result := jwtInvalidAlgorithm;
+  if not Base64uriToBin(pointer(Token), h - 1, bin) or
+     (bin = '') or
+     (StrLen(pointer(bin)) <> length(bin)) or // no #0 within
+     (head.InitJsonInPlace(pointer(bin), JSON_FAST +
+       [dvoNameCaseSensitive], @eoo) = nil) or
+     (eoo <> #0) or // nothing after the object
+     not head.IsObject then
+    exit;
+  for i := 0 to head.Count - 2 do
+    for j := i + 1 to head.Count - 1 do
+      if head.Names[i] = head.Names[j] then
+        exit;
+  if not JsonText(head, 'alg', alg) or
+     (alg <> Jwt.Algorithm) or
+     not JsonText(head, 'typ', typ) or
+     not (IdemPropNameU(typ, OAUTH2_JWT_TYP) or
+          IdemPropNameU(typ, 'application/' + OAUTH2_JWT_TYP)) or
+     (head.GetValueIndex('crit') >= 0) then
+    exit;
+  // the signature of the header and payload, as sent
+  Content.result := jwtInvalidSignature;
+  if not Base64uriToBin(PAnsiChar(pointer(Token)) + p, length(Token) - p, bin) then
+    exit;
+  signed.Text := pointer(Token);
+  signed.Len := p - 1;
+  if TJwtAbstractAccess(Jwt).CheckSignature(@signed, bin) <> jwtValid then
+    exit;
+  // the payload, then "exp", "nbf" and "iat" against the system clock
+  Content.result := jwtInvalidPayload;
+  if not Base64uriToBin(PAnsiChar(pointer(Token)) + h, p - h - 1, bin) or
+     (bin = '') then
+    exit;
+  TJwtAbstractAccess(Jwt).ParsePayload(pointer(bin), Content, []); // in place
+  result := (Content.result = jwtValid) and
+            TJwtAbstractAccess(Jwt).CheckAgainstActualTimestamp(Content);
+end;
+
+// verify the header, the signature and the registered claims of an access token
 function DecodeAccessToken(Jwt: TJwtAbstract; const Token, Issuer: RawUtf8;
   Now: TUnixTime; out Access: TOAuth2AccessToken): boolean;
 var
@@ -1011,10 +1179,8 @@ var
 begin
   result := false;
   if (Jwt = nil) or
-     (Token = '') then
-    exit;
-  Jwt.Verify(Token, jwtc);
-  if jwtc.result <> jwtValid then
+     (Token = '') or
+     not VerifyAccessToken(Jwt, Token, jwtc) then
     exit;
   Access.Issuer := jwtc.reg[jrcIssuer];
   Access.Subject := jwtc.reg[jrcSubject];
@@ -1025,16 +1191,49 @@ begin
   jwtc.data.GetAsRawUtf8('client_id', Access.ClientId);
   jwtc.data.GetAsRawUtf8(OAUTH2_GRANT_CLAIM, Access.GrantId);
   jwtc.data.GetAsRawUtf8('scope', scope);
+  // RFC 9068 2.2: iss, exp, aud, sub, client_id, iat and jti are required
   if (Access.Issuer <> Issuer) or
      (Access.Subject = '') or
      (Access.Audience = '') or
      (Access.ClientId = '') or
      (Access.GrantId = '') or
+     (Access.Jti = '') or
      (Access.ExpiresAt <= Now) or
+     (Access.IssuedAt <= 0) or
      (Access.IssuedAt > Now + OAUTH2_CLOCK_SKEW) or
      not OAuth2ScopeSplit(scope, Access.Scopes) then
     exit;
   result := true;
+end;
+
+// the RFC 7662 2.2 response of an active token, without its void members
+function IntrospectionJson(const Scopes: TRawUtf8DynArray; const ClientId,
+  Subject, Audience, Issuer, TokenType, Jti: RawUtf8;
+  ExpiresAt, IssuedAt: TUnixTime): RawUtf8;
+var
+  doc: TDocVariantData;
+
+  procedure Add(const Name, Value: RawUtf8);
+  begin
+    if Value <> '' then
+      doc.AddValue(Name, RawUtf8ToVariant(Value));
+  end;
+
+begin
+  doc.InitFast;
+  doc.AddValue('active', true);
+  Add('scope', OAuth2ScopeJoin(Scopes));
+  Add('client_id', ClientId);
+  Add('sub', Subject);
+  Add('aud', Audience);
+  Add('iss', Issuer);
+  if ExpiresAt > 0 then
+    doc.AddValue('exp', ExpiresAt);
+  if IssuedAt > 0 then
+    doc.AddValue('iat', IssuedAt);
+  Add('token_type', TokenType);
+  Add('jti', Jti);
+  result := doc.ToJson;
 end;
 
 
@@ -1115,6 +1314,16 @@ procedure ErrorResponse(out Response: TOAuth2ServerResponse;
 begin
   OAuth2JsonResponse(Response, OAUTH2_ERROR_STATUS[Error],
     OAuth2ErrorJson(Error, Description), ExtraHeaders);
+end;
+
+// RFC 6749 5.2: a 401, with a challenge if the client used HTTP Basic
+procedure InvalidClient(out Response: TOAuth2ServerResponse; Basic: boolean);
+begin
+  if Basic then
+    ErrorResponse(Response, oeInvalidClient, 'client authentication failed',
+      'WWW-Authenticate: Basic realm="oauth2"')
+  else
+    ErrorResponse(Response, oeInvalidClient, 'client authentication failed');
 end;
 
 procedure NotAllowed(out Response: TOAuth2ServerResponse;
@@ -1216,10 +1425,53 @@ begin
 end;
 
 function TOAuth2MemoryStore.DeleteClient(const ClientId: RawUtf8): boolean;
+var
+  i: PtrInt;
+  deleted: boolean;
 begin
   fSafe.Lock;
   try
     result := fClients.FindHashedAndDelete(ClientId) >= 0;
+    // its pending authorizations and unused codes: never for a client
+    // registered again with the same identifier
+    deleted := false;
+    for i := fPendingCount - 1 downto 0 do
+      if fPending[i].ClientId = ClientId then
+      begin
+        fPendings.DynArray^.Delete(i);
+        deleted := true;
+      end;
+    if deleted then
+      fPendings.ForceReHash;
+    deleted := false;
+    for i := fCodeCount - 1 downto 0 do
+      if (fCode[i].ClientId = ClientId) and
+         (fCode[i].GrantId = '') then
+      begin
+        fCodes.DynArray^.Delete(i);
+        deleted := true;
+      end;
+    if deleted then
+      fCodes.ForceReHash;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TOAuth2MemoryStore.ClientGrants(
+  const ClientId: RawUtf8): TRawUtf8DynArray;
+var
+  i: PtrInt;
+begin
+  result := nil;
+  if ClientId = '' then
+    exit;
+  fSafe.Lock;
+  try
+    for i := 0 to fGrantCount - 1 do
+      if (fGrant[i].ClientId = ClientId) and
+         not fGrant[i].Revoked then
+        AddRawUtf8(result, fGrant[i].Id);
   finally
     fSafe.UnLock;
   end;
@@ -1313,16 +1565,20 @@ begin
 end;
 
 function TOAuth2MemoryStore.ConsumeCode(const Hash, GrantId: RawUtf8;
-  KeepUntil: TUnixTime): boolean;
+  KeepUntil: TUnixTime; out UsedBy: RawUtf8): boolean;
 var
   i: PtrInt;
 begin
   result := false;
+  if GrantId = '' then
+    exit; // '' is an unused code
   fSafe.Lock;
   try
     i := fCodes.FindHashed(Hash);
-    if (i < 0) or
-       (fCode[i].GrantId <> '') then
+    if i < 0 then
+      exit;
+    UsedBy := fCode[i].GrantId;
+    if UsedBy <> '' then
       exit;
     fCode[i].GrantId := GrantId;
     fCode[i].ExpiresAt := KeepUntil;
@@ -1560,6 +1816,7 @@ begin
   result.RedirectAllowlist := nil;
   result.DynamicClientIdleSeconds := 30 * SecsPerDay;
   result.ClientCredentials := false;
+  result.IntrospectionClients := nil;
 end;
 
 // a deep copy: dynamic arrays are shared by reference on assignment
@@ -1571,6 +1828,7 @@ begin
   Dest.ScopesSupported := copy(Source.ScopesSupported);
   Dest.DefaultScopes := copy(Source.DefaultScopes);
   Dest.RedirectAllowlist := copy(Source.RedirectAllowlist);
+  Dest.IntrospectionClients := copy(Source.IntrospectionClients);
 end;
 
 function OAuth2JwtHS256(const Secret: RawUtf8): TJwtAbstract;
@@ -1608,6 +1866,7 @@ begin
   if IdemPropNameU(fJwt.Algorithm, 'none') then
     Invalid('the "none" JWT algorithm is not allowed');
   fJwt.Options := fJwt.Options + [joAllowUnexpectedClaims];
+  fJwtHeader := AccessTokenHeader(fJwt);
   // the issuer and the paths of the endpoints
   fIssuer := fSettings.Issuer;
   while (fIssuer <> '') and
@@ -1625,6 +1884,7 @@ begin
   fTokenPath := path + fSettings.BasePath + '/token';
   fRevokePath := path + fSettings.BasePath + '/revoke';
   fRegisterPath := path + fSettings.BasePath + '/register';
+  fIntrospectPath := path + fSettings.BasePath + '/introspect';
   OAuth2WellKnownPaths(path, fMetadataPaths, openid);
   // the resources, and the path-inserted metadata forms of their paths
   for i := 0 to high(fSettings.Resources) do
@@ -1647,6 +1907,11 @@ begin
     if OAuth2RedirectEntryError(fSettings.RedirectAllowlist[i]) <> '' then
       Invalid('invalid RedirectAllowlist entry ' +
         fSettings.RedirectAllowlist[i]);
+  for i := 0 to high(fSettings.IntrospectionClients) do
+    if (fSettings.IntrospectionClients[i] = '') or
+       (length(fSettings.IntrospectionClients[i]) > OAUTH2_CLIENT_ID_MAX) or
+       HasControlChar(fSettings.IntrospectionClients[i]) then
+      Invalid('invalid IntrospectionClients entry');
   if fSettings.AccessTokenSeconds <= 0 then
     fSettings.AccessTokenSeconds := 3600;
   if fSettings.RefreshTokenSeconds <= 0 then
@@ -1714,6 +1979,15 @@ begin
   doc.AddValue('token_endpoint_auth_methods_supported', ScopesJson(methods));
   doc.AddValue('revocation_endpoint_auth_methods_supported',
     ScopesJson(methods));
+  if fSettings.IntrospectionClients <> nil then
+  begin
+    // RFC 7662 2.1: only confidential clients may introspect
+    doc.AddValue('introspection_endpoint',
+      RawUtf8ToVariant(fIssuer + fSettings.BasePath + '/introspect'));
+    doc.AddValue('introspection_endpoint_auth_methods_supported',
+      _ArrFast([OAUTH2_AUTH_METHOD_TEXT[oamSecretBasic],
+                OAUTH2_AUTH_METHOD_TEXT[oamSecretPost]]));
+  end;
   doc.AddValue('code_challenge_methods_supported',
     _ArrFast([OAUTH2_PKCE_S256]));
   if fSettings.ScopesSupported <> nil then
@@ -1775,6 +2049,28 @@ begin
     Invalid('duplicated client_id');
 end;
 
+function TOAuth2Server.DeleteClient(const aClientId: RawUtf8): boolean;
+var
+  grants: TRawUtf8DynArray;
+  i, revoked: PtrInt;
+begin
+  // deleted first: the client obtains no new grant, nor refreshes any - and
+  // NewGrant() checks the client again once its grant is stored
+  result := fStore.DeleteClient(aClientId);
+  grants := fStore.ClientGrants(aClientId);
+  revoked := 0;
+  for i := 0 to high(grants) do
+    if RevokeGrant(grants[i]) then // notified, as any revocation
+      inc(revoked);
+  if revoked < length(grants) then
+    fLog.Add.Log(sllWarning, 'OAuth2: client % deleted, but only % of % ' +
+      'grant(s) revoked', [aClientId, revoked, length(grants)], self)
+  else if result or
+          (grants <> nil) then
+    fLog.Add.Log(sllInfo, 'OAuth2: client % deleted, % grant(s) revoked',
+      [aClientId, revoked], self);
+end;
+
 function TOAuth2Server.Process(const aRequest: TOAuth2ServerRequest;
   out aResponse: TOAuth2ServerResponse): boolean;
 var
@@ -1791,6 +2087,9 @@ begin
     else if fSettings.DynamicRegistration and
             (aRequest.Path = fRegisterPath) then
       RegisterEndpoint(aRequest, aResponse)
+    else if (fSettings.IntrospectionClients <> nil) and
+            (aRequest.Path = fIntrospectPath) then
+      IntrospectEndpoint(aRequest, aResponse)
     else if FindRawUtf8(fMetadataPaths, aRequest.Path) >= 0 then
       MetadataEndpoint(aRequest, aResponse)
     else
@@ -1974,6 +2273,13 @@ begin
     err := oeInvalidRequest;
     desc := 'state is too long';
   end
+  else if HasControlChar(state) then
+  begin
+    // RFC 6749 A.5: not a state - and a store may not keep it as it is
+    state := '';
+    err := oeInvalidRequest;
+    desc := 'invalid state';
+  end
   else if opResource in dup then
   begin
     err := oeInvalidTarget;
@@ -2114,8 +2420,8 @@ begin
   Basic := false;
   id := ClientId;
   secret := ClientSecret;
-  auth := '';
-  FindNameValue(Request.Headers, 'AUTHORIZATION:', auth);
+  if not GetAuthorization(Request.Headers, auth) then
+    exit; // sent twice: which one is the client ?
   if auth <> '' then
   begin
     // RFC 6749 2.3.1: base64 of the form-urlencoded id ':' secret
@@ -2127,11 +2433,11 @@ begin
     if (colon <= 1) or
        (secret <> '') then
       exit; // invalid, or two authentication methods (RFC 6749 2.3)
-    id := UrlDecode(copy(decoded, 1, colon - 1));
+    id := OAuth2FormDecode(copy(decoded, 1, colon - 1));
     if (ClientId <> '') and
        (ClientId <> id) then
       exit;
-    secret := UrlDecode(copy(decoded, colon + 1, maxInt));
+    secret := OAuth2FormDecode(copy(decoded, colon + 1, maxInt));
   end;
   // always one digest, even for an unknown or a public client
   hash := OAuth2TokenHash(secret);
@@ -2156,6 +2462,8 @@ end;
 function TOAuth2Server.NewGrant(const Client: TOAuth2ClientInfo;
   const Subject, Resource: RawUtf8; const Scopes: TRawUtf8DynArray;
   Now, ExpiresAt: TUnixTime): TOAuth2Grant;
+var
+  current: TOAuth2ClientInfo;
 begin
   result.Id := OAuth2RandomToken(24);
   result.ClientId := Client.ClientId;
@@ -2167,6 +2475,13 @@ begin
   result.Revoked := false;
   if not fStore.AddGrant(result) then
     raise EOAuth2Server.CreateUtf8('%: grant not stored', [self]);
+  // the client was authenticated before: if DeleteClient() ran meanwhile,
+  // either it listed this grant, or the client is seen deleted here
+  if fStore.GetClient(Client.ClientId, current) and
+     (current.CreatedAt = Client.CreatedAt) then
+    exit;
+  fStore.RevokeGrant(result.Id); // no token was issued from it
+  result.Id := '';
 end;
 
 function TOAuth2Server.NewRefreshToken(const GrantId: RawUtf8;
@@ -2193,8 +2508,9 @@ end;
 function TOAuth2Server.NewAccessToken(const Grant: TOAuth2Grant;
   const Scopes: TRawUtf8DynArray; Now: TUnixTime): RawUtf8;
 begin
-  // the TJwtAbstract has no claim: all claims are set here, on our clock
-  result := fJwt.Compute([
+  // the TJwtAbstract has no claim: all claims are set here, on our clock -
+  // signed as TJwtAbstract.Compute() does, but with our RFC 9068 header
+  result := fJwtHeader + BinToBase64Uri(JsonEncode([
     'iss', fIssuer,
     'sub', Grant.Subject,
     'aud', Grant.Resource,
@@ -2203,7 +2519,10 @@ begin
     'iat', Now,
     'exp', Now + fSettings.AccessTokenSeconds,
     'jti', OAuth2RandomToken(16),
-    OAUTH2_GRANT_CLAIM, Grant.Id]);
+    OAUTH2_GRANT_CLAIM, Grant.Id]));
+  result := result + '.' + TJwtAbstractAccess(fJwt).ComputeSignature(result);
+  if length(result) > JWT_MAXSIZE then // as TJwtAbstract.Compute()
+    raise EOAuth2Server.CreateUtf8('%: oversized access token', [self]);
 end;
 
 function TOAuth2Server.TokenFromCode(const Client: TOAuth2ClientInfo;
@@ -2212,7 +2531,7 @@ function TOAuth2Server.TokenFromCode(const Client: TOAuth2ClientInfo;
 var
   c: TOAuth2Code;
   g: TOAuth2Grant;
-  hash: RawUtf8;
+  hash, used: RawUtf8;
   now, expires: TUnixTime;
   refresh: boolean;
 begin
@@ -2258,11 +2577,21 @@ begin
   if expires < now + fSettings.AccessTokenSeconds then
     expires := now + fSettings.AccessTokenSeconds;
   g := NewGrant(Client, c.Subject, c.Resource, c.Scopes, now, expires);
+  if g.Id = '' then
+    exit; // the client was deleted meanwhile
   // exactly one of several parallel exchanges consumes the code - and the
   // used code is kept as long as its grant, to detect a replay
-  if not fStore.ConsumeCode(hash, g.Id, expires) then
+  if not fStore.ConsumeCode(hash, g.Id, expires, used) then
   begin
     fStore.RevokeGrant(g.Id); // no token was issued from it
+    if (used <> '') and
+       (used <> g.Id) then
+    begin
+      // a parallel replay: the code was sent twice, as above
+      fLog.Add.Log(sllWarning, 'OAuth2: authorization code of client % ' +
+        'presented twice at once: its grant is revoked', [Client.ClientId], self);
+      RevokeGrant(used);
+    end;
     exit;
   end;
   if refresh then
@@ -2282,6 +2611,20 @@ var
   hash: RawUtf8;
   scopes: TRawUtf8DynArray;
   now: TUnixTime;
+
+  procedure Reused;
+  begin
+    // RFC 9700 4.14.2: a rotated token presented again revokes the grant -
+    // unless two parallel refreshes of the same client just raced
+    if (fSettings.RefreshReuseGraceSeconds > 0) and
+       (now - t.UsedAt <= fSettings.RefreshReuseGraceSeconds) and
+       (t.Generation = fStore.LatestGeneration(g.Id) - 1) then
+      exit;
+    fLog.Add.Log(sllWarning, 'OAuth2: refresh token of client % presented ' +
+      'again: its grant is revoked', [Client.ClientId], self);
+    RevokeGrant(g.Id);
+  end;
+
 begin
   if Refresh = '' then
   begin
@@ -2300,15 +2643,7 @@ begin
     exit;
   if t.UsedAt <> 0 then
   begin
-    // RFC 9700 4.14.2: a rotated token presented again revokes the grant -
-    // unless two parallel refreshes of the same client just raced
-    if (fSettings.RefreshReuseGraceSeconds > 0) and
-       (now - t.UsedAt <= fSettings.RefreshReuseGraceSeconds) and
-       (t.Generation = fStore.LatestGeneration(g.Id) - 1) then
-      exit;
-    fLog.Add.Log(sllWarning, 'OAuth2: refresh token of client % presented ' +
-      'again: its grant is revoked', [Client.ClientId], self);
-    RevokeGrant(g.Id);
+    Reused;
     exit;
   end;
   if now >= t.ExpiresAt then
@@ -2336,6 +2671,11 @@ begin
   if not fStore.RotateRefreshToken(hash, now, next) then
   begin
     Token.RefreshToken := '';
+    // rotated meanwhile, maybe by another process: a reuse all the same,
+    // within the same grace as if it came a bit later
+    if fStore.GetRefreshToken(hash, t) and
+       (t.UsedAt <> 0) then
+      Reused;
     exit;
   end;
   // the grant outlives both its new refresh token and its new access token
@@ -2379,6 +2719,11 @@ begin
     now := GetNow;
     g := NewGrant(Client, Client.ClientId, audience, scopes, now,
       now + fSettings.AccessTokenSeconds);
+    if g.Id = '' then
+    begin
+      result := oeInvalidClient; // deleted meanwhile
+      exit;
+    end;
     Token.AccessToken := NewAccessToken(g, scopes, now);
     Token.ExpiresIn := fSettings.AccessTokenSeconds;
     Token.Scope := OAuth2ScopeJoin(scopes);
@@ -2445,11 +2790,7 @@ begin
   if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
      client, basic) then
   begin
-    if basic then
-      ErrorResponse(aResponse, oeInvalidClient,
-        'client authentication failed', 'WWW-Authenticate: Basic realm="oauth2"')
-    else
-      ErrorResponse(aResponse, oeInvalidClient, 'client authentication failed');
+    InvalidClient(aResponse, basic);
     exit;
   end;
   if not (grant in client.GrantTypes) then
@@ -2470,7 +2811,12 @@ begin
   else
     err := TokenFromClient(client, p[opScope], p[opResource], token, desc);
   end;
-  if err <> oeNone then
+  if err = oeInvalidClient then
+  begin
+    InvalidClient(aResponse, basic); // deleted meanwhile
+    exit;
+  end
+  else if err <> oeNone then
   begin
     ErrorResponse(aResponse, err, desc);
     exit;
@@ -2510,11 +2856,7 @@ begin
   if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
      client, basic) then
   begin
-    if basic then
-      ErrorResponse(aResponse, oeInvalidClient,
-        'client authentication failed', 'WWW-Authenticate: Basic realm="oauth2"')
-    else
-      ErrorResponse(aResponse, oeInvalidClient, 'client authentication failed');
+    InvalidClient(aResponse, basic);
     exit;
   end;
   if p[opToken] = '' then
@@ -2535,6 +2877,118 @@ begin
   // RFC 7009 2.2: 200 whatever the token
   OAuth2JsonResponse(aResponse, HTTP_SUCCESS, '');
   aResponse.ContentType := '';
+end;
+
+function TOAuth2Server.IntrospectAllowed(const CallerId,
+  Audience: RawUtf8): boolean;
+begin
+  result := not Assigned(fOnIntrospectAudience) or
+            fOnIntrospectAudience(CallerId, Audience);
+end;
+
+function TOAuth2Server.IntrospectAccess(const CallerId, Token: RawUtf8;
+  Now: TUnixTime): RawUtf8;
+var
+  access: TOAuth2AccessToken;
+begin
+  // signature, "iss", "exp", then a grant neither revoked nor expired
+  if DecodeAccessToken(fJwt, Token, fIssuer, Now, access) and
+     GrantActive(access.GrantId) and
+     IntrospectAllowed(CallerId, access.Audience) then
+    result := IntrospectionJson(access.Scopes, access.ClientId,
+      access.Subject, access.Audience, access.Issuer, 'Bearer', access.Jti,
+      access.ExpiresAt, access.IssuedAt)
+  else
+    result := '';
+end;
+
+function TOAuth2Server.IntrospectRefresh(const CallerId, Token: RawUtf8;
+  Now: TUnixTime): RawUtf8;
+var
+  t: TOAuth2RefreshToken;
+  g: TOAuth2Grant;
+begin
+  // unused, unexpired, of a grant neither revoked nor expired
+  result := '';
+  if not fStore.GetRefreshToken(OAuth2TokenHash(Token), t) or
+     (t.UsedAt <> 0) or
+     (Now >= t.ExpiresAt) or
+     not fStore.GetGrant(t.GrantId, g) or
+     g.Revoked or
+     (Now >= g.ExpiresAt) or
+     not IntrospectAllowed(CallerId, g.Resource) then
+    exit;
+  if t.ExpiresAt > g.ExpiresAt then
+    t.ExpiresAt := g.ExpiresAt;
+  // RFC 7662 2.2: "token_type" is a RFC 6749 5.1 access token type
+  result := IntrospectionJson(g.Scopes, g.ClientId, g.Subject, g.Resource,
+    fIssuer, '', '', t.ExpiresAt, 0);
+end;
+
+procedure TOAuth2Server.IntrospectEndpoint(const aRequest: TOAuth2ServerRequest;
+  out aResponse: TOAuth2ServerResponse);
+var
+  p: TOAuth2Params;
+  dup: TOAuth2ParamSet;
+  client: TOAuth2ClientInfo;
+  basic: boolean;
+  json: RawUtf8;
+  now: TUnixTime;
+begin
+  if aRequest.Method <> 'POST' then
+  begin
+    NotAllowed(aResponse, 'POST');
+    exit;
+  end;
+  if not IsForm(aRequest) then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest,
+      'the body must be application/x-www-form-urlencoded');
+    exit;
+  end;
+  ParseParams(aRequest.Body, p, dup);
+  if dup <> [] then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest, 'a parameter is repeated');
+    exit;
+  end;
+  // RFC 7662 2.1: the caller authenticates - a public client can not
+  if not AuthenticateClient(aRequest, p[opClientId], p[opClientSecret],
+     client, basic) or
+     (client.AuthMethod = oamNone) then
+  begin
+    InvalidClient(aResponse, basic);
+    exit;
+  end;
+  if FindRawUtf8(fSettings.IntrospectionClients, client.ClientId) < 0 then
+  begin
+    OAuth2JsonResponse(aResponse, HTTP_FORBIDDEN, OAuth2ErrorJson(
+      oeUnauthorizedClient, 'the client is not allowed to introspect'));
+    exit;
+  end;
+  if p[opToken] = '' then
+  begin
+    ErrorResponse(aResponse, oeInvalidRequest, 'token is required');
+    exit;
+  end;
+  // RFC 7662 2.1: the hint only chooses which kind is looked up first
+  now := GetNow;
+  if p[opTokenTypeHint] = 'refresh_token' then
+  begin
+    json := IntrospectRefresh(client.ClientId, p[opToken], now);
+    if json = '' then
+      json := IntrospectAccess(client.ClientId, p[opToken], now);
+  end
+  else
+  begin
+    json := IntrospectAccess(client.ClientId, p[opToken], now);
+    if json = '' then
+      json := IntrospectRefresh(client.ClientId, p[opToken], now);
+  end;
+  // RFC 7662 2.2: never tell why a token is not active
+  if json = '' then
+    json := '{"active":false}';
+  OAuth2JsonResponse(aResponse, HTTP_SUCCESS, json);
 end;
 
 procedure TOAuth2Server.RegisterEndpoint(const aRequest: TOAuth2ServerRequest;
@@ -2827,6 +3281,13 @@ begin
       fCachePurge := Now + fCacheSeconds;
     end;
     i := fCacheHash.FindHashedForAdding(GrantId, added);
+    if Active and
+       not added and
+       not fCache[i].Active and
+       (Now < fCache[i].ExpiresAt) then
+      // a grant is never active again: GrantRevoked() was called while
+      // OnGrantActive was being asked, and its answer came first
+      exit;
     fCache[i].GrantId := GrantId;
     fCache[i].ExpiresAt := Now + fCacheSeconds;
     fCache[i].Active := Active;
@@ -2871,12 +3332,21 @@ function TOAuth2ResourceServer.Verify(const aAuthorization: RawUtf8;
   out aToken: TOAuth2AccessToken): TOAuth2Error;
 var
   token: RawUtf8;
-  i: PtrInt;
+  i, b, e: PtrInt;
 begin
   result := oeInvalidRequest;
   if not IdemPChar(pointer(aAuthorization), 'BEARER ') then
     exit;
-  token := TrimU(copy(aAuthorization, 8, maxInt));
+  // RFC 6750 2.1: spaces around the token, and nothing else
+  b := 8;
+  e := length(aAuthorization);
+  while (b <= e) and
+        (aAuthorization[b] = ' ') do
+    inc(b);
+  while (e >= b) and
+        (aAuthorization[e] = ' ') do
+    dec(e);
+  token := copy(aAuthorization, b, e - b + 1);
   if token = '' then
     exit;
   result := oeInvalidToken;
@@ -2920,8 +3390,8 @@ var
   err: TOAuth2Error;
   resp: TOAuth2ServerResponse;
 begin
-  auth := '';
-  FindNameValue(Ctxt.InHeaders, 'AUTHORIZATION:', auth);
+  // sent twice: no bearer token is trusted
+  GetAuthorization(Ctxt.InHeaders, auth);
   err := Verify(auth, aRequiredScopes, aToken);
   if err = oeNone then
   begin

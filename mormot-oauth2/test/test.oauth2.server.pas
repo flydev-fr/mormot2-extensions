@@ -23,6 +23,10 @@ uses
   mormot.ext.oauth2,
   mormot.ext.oauth2.server;
 
+const
+  /// basic-app:basic-secret
+  BASIC_APP = 'Authorization: Basic YmFzaWMtYXBwOmJhc2ljLXNlY3JldA==';
+
 type
   TTestOAuth2Server = class(TSynTestCase)
   protected
@@ -37,7 +41,7 @@ type
       var Response: TOAuth2ServerResponse);
     function OnHttp(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure NewServer(aGrace: integer = 0; aDynamic: boolean = true;
-      aAccessSeconds: integer = 3600);
+      aAccessSeconds: integer = 3600; aIntrospection: boolean = true);
     function Call(const Method, Url: RawUtf8; const Body: RawUtf8 = '';
       const ContentType: RawUtf8 = '';
       const Headers: RawUtf8 = ''): TOAuth2ServerResponse;
@@ -58,6 +62,12 @@ type
       const Extra: RawUtf8 = ''): integer;
     function Bearer(const AccessToken: RawUtf8;
       const Scopes: array of RawUtf8): TOAuth2Error;
+    function Introspect(const Token: RawUtf8; const Hint: RawUtf8 = '';
+      const Headers: RawUtf8 = BASIC_APP;
+      const Extra: RawUtf8 = ''): TOAuth2ServerResponse;
+    function Active(const Token: RawUtf8; const Hint: RawUtf8 = '';
+      const Headers: RawUtf8 = BASIC_APP; const Extra: RawUtf8 = ''): boolean;
+    function IntrospectAudience(const CallerId, Audience: RawUtf8): boolean;
   public
     destructor Destroy; override;
   published
@@ -69,6 +79,7 @@ type
     procedure ClientAuthentication;
     procedure ClientCredentials;
     procedure Revocation;
+    procedure Introspection;
     procedure DynamicRegistration;
     procedure BearerVerification;
     procedure PurgeExpired;
@@ -84,7 +95,6 @@ const
   APP_CB = 'https://app.example.com/cb';
   LOOP_CB = 'http://localhost/callback';
   VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
-  BASIC_APP = 'Authorization: Basic YmFzaWMtYXBwOmJhc2ljLXNlY3JldA=='; // basic-app:basic-secret
   FORM_TYPE = 'application/x-www-form-urlencoded';
 
 function QueryParam(const Url, Name: RawUtf8): RawUtf8;
@@ -151,7 +161,7 @@ begin
 end;
 
 procedure TTestOAuth2Server.NewServer(aGrace: integer; aDynamic: boolean;
-  aAccessSeconds: integer);
+  aAccessSeconds: integer; aIntrospection: boolean);
 var
   s: TOAuth2ServerSettings;
 begin
@@ -170,6 +180,9 @@ begin
   s.AccessTokenSeconds := aAccessSeconds;
   if aAccessSeconds > 3600 then
     s.RefreshTokenSeconds := 3600;
+  if aIntrospection then
+    s.IntrospectionClients := TRawUtf8DynArrayFrom(['basic-app', 'public-app',
+      'post-app']);
   fServer := TOAuth2Server.Create(s,
     OAuth2JwtHS256('a test secret of at least 32 bytes long'));
   fServer.Clock := Clock;
@@ -279,6 +292,34 @@ var
   t: TOAuth2AccessToken;
 begin
   result := fResource.Verify('Bearer ' + AccessToken, Scopes, t);
+end;
+
+function TTestOAuth2Server.Introspect(const Token, Hint, Headers,
+  Extra: RawUtf8): TOAuth2ServerResponse;
+begin
+  result := PostForm('/oauth/introspect', OAuth2Form(['token', Token,
+    'token_type_hint', Hint]) + Extra, Headers);
+end;
+
+function TTestOAuth2Server.Active(const Token, Hint, Headers,
+  Extra: RawUtf8): boolean;
+var
+  r: TOAuth2ServerResponse;
+begin
+  r := Introspect(Token, Hint, Headers, Extra);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  Check(PosEx('Cache-Control: no-store', r.Headers) > 0, 'no-store');
+  result := r.Body <> '{"active":false}';
+  if result then
+    Check(IdemPChar(pointer(r.Body), '{"ACTIVE":TRUE'), 'active');
+end;
+
+function TTestOAuth2Server.IntrospectAudience(const CallerId,
+  Audience: RawUtf8): boolean;
+begin
+  // basic-app serves MCP only, the other introspection clients see all
+  result := (CallerId <> 'basic-app') or
+            (Audience = MCP);
 end;
 
 procedure TTestOAuth2Server.Metadata;
@@ -750,6 +791,241 @@ begin
   CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
   r := Call('GET', '/oauth/revoke');
   CheckEqual(r.Status, HTTP_NOTALLOWED);
+end;
+
+procedure TTestOAuth2Server.Introspection;
+var
+  t, t2, cc: TOAuth2TokenResponse;
+  r: TOAuth2ServerResponse;
+  v: variant;
+  doc: PDocVariantData;
+  access: TOAuth2AccessToken;
+  forged, desc: RawUtf8;
+  jwt: TJwtAbstract;
+  i: PtrInt;
+  rt: TOAuth2RefreshToken;
+  g: TOAuth2Grant;
+begin
+  // disabled when no client may introspect: 404 and absent from the metadata
+  NewServer(0, true, 3600, {introspection=}false);
+  CheckEqual(fServer.IntrospectPath, '/oauth/introspect');
+  Check(not fServer.Process(OAuth2ServerRequest('POST', '/oauth/introspect',
+    'token=x', FORM_TYPE, BASIC_APP), r), 'disabled');
+  Check(PosEx('introspection', fServer.Metadata) = 0, 'no metadata');
+  // RFC 8414 metadata members
+  NewServer;
+  v := _JsonFast(fServer.Metadata);
+  doc := _Safe(v);
+  CheckEqual(doc^.U['introspection_endpoint'], ISSUER + '/oauth/introspect');
+  CheckEqual(doc^.A['introspection_endpoint_auth_methods_supported']^.ToJson,
+    '["client_secret_basic","client_secret_post"]');
+  Check(NewTokens('public-app', t));
+  // the caller must authenticate, as a confidential client of the allowlist
+  r := Introspect(t.AccessToken, '', '');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'no authentication');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client');
+  r := Introspect(t.AccessToken, '', 'Authorization: Basic YmFzaWMtYXBwOndyb25n');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'wrong secret');
+  Check(PosEx('WWW-Authenticate: Basic', r.Headers) > 0);
+  Check(PosEx('active', r.Body) = 0);
+  r := Introspect(t.AccessToken, '', '', '&client_id=public-app');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'listed public client');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client');
+  fServer.AddClient('other-api', 'other-secret', oamSecretPost,
+    [ogtClientCredentials], [], []);
+  r := Introspect(t.AccessToken, '', '',
+    '&client_id=other-api&client_secret=other-secret');
+  CheckEqual(r.Status, HTTP_FORBIDDEN, 'not in the allowlist');
+  CheckEqual(JsonU(r.Body, 'error'), 'unauthorized_client');
+  Check(PosEx('active', r.Body) = 0);
+  // malformed requests
+  r := Call('GET', '/oauth/introspect?token=' + t.AccessToken, '', '', BASIC_APP);
+  CheckEqual(r.Status, HTTP_NOTALLOWED);
+  r := Call('POST', '/oauth/introspect', 'token=' + t.AccessToken,
+    JSON_CONTENT_TYPE, BASIC_APP);
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request', 'not a form');
+  r := Introspect(t.AccessToken, '', BASIC_APP, '&token=other');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request', 'repeated token');
+  r := Introspect(t.AccessToken, 'access_token', BASIC_APP,
+    '&token_type_hint=refresh_token');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request', 'repeated hint');
+  r := Introspect('', '');
+  CheckEqual(r.Status, HTTP_BADREQUEST, 'no token');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_request');
+  // an active access token
+  r := Introspect(t.AccessToken);
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  Check(PosEx('Cache-Control: no-store', r.Headers) > 0);
+  CheckEqual(r.ContentType, 'application/json; charset=utf-8');
+  CheckEqual(ord(fResource.Verify('Bearer ' + t.AccessToken, [], access)),
+    ord(oeNone));
+  v := _JsonFast(r.Body);
+  doc := _Safe(v);
+  Check(doc^.B['active']);
+  CheckEqual(doc^.U['scope'], 'read');
+  CheckEqual(doc^.U['client_id'], 'public-app');
+  CheckEqual(doc^.U['sub'], 'alice');
+  CheckEqual(doc^.U['aud'], MCP);
+  CheckEqual(doc^.U['iss'], ISSUER);
+  CheckEqual(doc^.I['exp'], fNow + 3600);
+  CheckEqual(doc^.I['iat'], fNow);
+  CheckEqual(doc^.U['token_type'], 'Bearer');
+  CheckEqual(doc^.U['jti'], access.Jti);
+  Check(access.Jti <> '');
+  // an active refresh token
+  r := Introspect(t.RefreshToken, 'refresh_token');
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  v := _JsonFast(r.Body);
+  doc := _Safe(v);
+  Check(doc^.B['active']);
+  CheckEqual(doc^.U['scope'], 'read');
+  CheckEqual(doc^.U['client_id'], 'public-app');
+  CheckEqual(doc^.U['sub'], 'alice');
+  CheckEqual(doc^.U['aud'], MCP);
+  CheckEqual(doc^.U['iss'], ISSUER);
+  CheckEqual(doc^.I['exp'], fNow + 30 * SecsPerDay);
+  Check(doc^.GetValueIndex('token_type') < 0, 'not an access token type');
+  Check(doc^.GetValueIndex('iat') < 0);
+  Check(doc^.GetValueIndex('jti') < 0);
+  // the hint is only a hint: a wrong or unknown one changes nothing
+  Check(Active(t.AccessToken, 'refresh_token'), 'access with refresh hint');
+  Check(Active(t.RefreshToken, 'access_token'), 'refresh with access hint');
+  Check(Active(t.RefreshToken), 'refresh without hint');
+  Check(Active(t.AccessToken, 'unknown'), 'unknown hint');
+  // client_secret_post, and a client_credentials token
+  r := PostForm('/oauth/token', 'grant_type=client_credentials', BASIC_APP);
+  Check(OAuth2ParseTokenJson(r.Body, cc, desc) = oeNone);
+  r := Introspect(cc.AccessToken, '', '',
+    '&client_id=basic-app&client_secret=basic-secret');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'post for a basic client');
+  Check(Active(cc.AccessToken, '', '',
+    '&client_id=post-app&client_secret=post-secret'), 'client_secret_post');
+  r := Introspect(cc.AccessToken, '', '',
+    '&client_id=post-app&client_secret=wrong');
+  CheckEqual(r.Status, HTTP_UNAUTHORIZED, 'wrong post secret');
+  CheckEqual(JsonU(r.Body, 'error'), 'invalid_client');
+  CheckEqual(JsonU(Introspect(cc.AccessToken).Body, 'sub'), 'basic-app');
+  // introspection never consumes a refresh token
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_SUCCESS);
+  Check(not Active(t.RefreshToken), 'used refresh token');
+  Check(not Active(t.RefreshToken, 'refresh_token'), 'used, with hint');
+  Check(Active(t2.RefreshToken), 'its successor');
+  Check(Active(t.AccessToken), 'the grant is still active');
+  Check(Active(t2.AccessToken));
+  // garbage, forged and tampered tokens: only {"active":false}
+  for i := 0 to 3 do
+  begin
+    case i of
+      0:
+        forged := 'garbage';
+      1:
+        forged := 'a.b.c';
+      2:
+        begin
+          forged := t2.AccessToken;
+          forged[length(forged) - 2] :=
+            AnsiChar(ord(forged[length(forged) - 2]) xor 1);
+        end;
+    else
+      begin
+        jwt := OAuth2JwtHS256('another secret of at least 32 bytes long');
+        try
+          jwt.Options := jwt.Options + [joAllowUnexpectedClaims];
+          forged := jwt.Compute(['iss', ISSUER, 'sub', 'alice', 'aud', MCP,
+            'client_id', 'public-app', 'scope', 'read', 'iat', fNow,
+            'exp', fNow + 3600, 'jti', 'x', OAUTH2_GRANT_CLAIM,
+            access.GrantId]);
+        finally
+          jwt.Free;
+        end;
+      end;
+    end;
+    r := Introspect(forged);
+    CheckEqual(r.Status, HTTP_SUCCESS);
+    CheckEqual(r.Body, '{"active":false}');
+    r := Introspect(forged, 'refresh_token');
+    CheckEqual(r.Body, '{"active":false}');
+  end;
+  // expiry: the access token first, then the refresh token
+  inc(fNow, 3599);
+  Check(Active(t2.AccessToken), 'just before exp');
+  inc(fNow);
+  Check(not Active(t2.AccessToken), 'at exp');
+  inc(fNow);
+  Check(not Active(t2.AccessToken), 'expired access token');
+  Check(Active(t2.RefreshToken), 'refresh token still valid');
+  inc(fNow, 30 * SecsPerDay);
+  Check(not Active(t2.RefreshToken), 'expired refresh token');
+  fNow := UnixTimeUtc;
+  // revocation of the grant: all its tokens are inactive
+  Check(NewTokens('public-app', t));
+  Check(Active(t.AccessToken));
+  Check(Active(t.RefreshToken));
+  r := PostForm('/oauth/revoke', OAuth2Form(['token', t.AccessToken,
+    'client_id', 'public-app']));
+  CheckEqual(r.Status, HTTP_SUCCESS);
+  r := Introspect(t.AccessToken);
+  CheckEqual(r.Body, '{"active":false}', 'revoked access token');
+  r := Introspect(t.RefreshToken, 'refresh_token');
+  CheckEqual(r.Body, '{"active":false}', 'revoked refresh token');
+  CheckEqual(Introspect('x').Body, r.Body, 'same answer for any reason');
+  // a reused refresh token revokes the grant: nothing is active any more
+  Check(NewTokens('public-app', t));
+  CheckEqual(Refresh('public-app', t.RefreshToken, t2), HTTP_SUCCESS);
+  CheckEqual(Refresh('public-app', t.RefreshToken, cc), HTTP_BADREQUEST);
+  Check(not Active(t2.RefreshToken), 'reuse revoked the successor');
+  Check(not Active(t2.AccessToken), 'reuse revoked the access token');
+  // the exact expiry of a refresh token, on a grant still active
+  Check(NewTokens('public-app', t));
+  Check(fServer.Store.GetRefreshToken(OAuth2TokenHash(t.RefreshToken), rt));
+  rt.Hash := OAuth2TokenHash('short-lived');
+  rt.ExpiresAt := fNow + 10;
+  Check(fServer.Store.AddRefreshToken(rt));
+  inc(fNow, 9);
+  Check(Active('short-lived'), 'just before its expiry');
+  inc(fNow);
+  Check(not Active('short-lived'), 'at its expiry');
+  Check(Active(t.RefreshToken), 'the grant is still active');
+  // a refresh token is never active beyond its grant
+  g.Id := 'short-grant';
+  g.ClientId := 'public-app';
+  g.Subject := 'bob';
+  g.Resource := MCP;
+  g.Scopes := TRawUtf8DynArrayFrom(['read']);
+  g.CreatedAt := fNow;
+  g.ExpiresAt := fNow + 5;
+  g.Revoked := false;
+  Check(fServer.Store.AddGrant(g));
+  rt.Hash := OAuth2TokenHash('long-lived');
+  rt.GrantId := g.Id;
+  rt.ExpiresAt := fNow + 100;
+  Check(fServer.Store.AddRefreshToken(rt));
+  r := Introspect('long-lived');
+  CheckEqual(JsonU(r.Body, 'sub'), 'bob');
+  v := _JsonFast(r.Body);
+  CheckEqual(_Safe(v)^.I['exp'], fNow + 5, 'grant expiry');
+  inc(fNow, 5);
+  Check(not Active('long-lived'), 'grant expired');
+  fNow := UnixTimeUtc;
+  // RFC 7662 4: a caller only sees the tokens of the resources it serves
+  fServer.OnIntrospectAudience := IntrospectAudience;
+  Check(NewTokens('public-app', t));
+  Check(Active(t.AccessToken), 'MCP for basic-app');
+  Check(Active(t.RefreshToken), 'MCP refresh for basic-app');
+  Authorize('public-app', APP_CB, VERIFIER, '&resource=' + UrlEncode(OTHER));
+  forged := QueryParam(fServer.ApproveAuthorization(fPending.Id, 'bob',
+    'read'), 'code');
+  CheckEqual(Exchange('public-app', forged, APP_CB, VERIFIER, t2),
+    HTTP_SUCCESS);
+  r := Introspect(t2.AccessToken);
+  CheckEqual(r.Body, '{"active":false}', 'OTHER access for basic-app');
+  r := Introspect(t2.RefreshToken, 'refresh_token');
+  CheckEqual(r.Body, '{"active":false}', 'OTHER refresh for basic-app');
+  r := Introspect(t2.AccessToken, '', '',
+    '&client_id=post-app&client_secret=post-secret');
+  CheckEqual(JsonU(r.Body, 'aud'), OTHER, 'OTHER for post-app');
+  Check(Active(t2.RefreshToken, '', '',
+    '&client_id=post-app&client_secret=post-secret'));
 end;
 
 procedure TTestOAuth2Server.DynamicRegistration;

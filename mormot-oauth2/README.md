@@ -5,15 +5,16 @@ Pure mORMot 2 OAuth 2.1: an authorization server, a resource server guard and a 
 ## Units
 - `mormot.ext.oauth2`: shared building blocks. RFC 6749 errors and token responses, PKCE S256 (RFC 7636), redirect URI rules (exact, `/*` prefix, RFC 8252 any-port loopback), scopes, secure random tokens, well-known paths.
 - `mormot.ext.oauth2.server`: authorization server and resource server.
-  - Endpoints: RFC 8414 metadata, `authorize`, `token`, RFC 7009 `revoke`, RFC 7591 `register` (optional).
+  - Endpoints: RFC 8414 metadata, `authorize`, `token`, RFC 7009 `revoke`, RFC 7662 `introspect` (optional, for the confidential clients listed in `IntrospectionClients`, restricted to their resources by `OnIntrospectAudience`), RFC 7591 `register` (optional).
   - The code flow requires PKCE S256 and supports RFC 8707 `resource`. Every redirect carries RFC 9207 `iss`.
-  - Refresh tokens rotate, and reusing one revokes the whole grant.
-  - Access tokens are JWTs signed by any mORMot `TJwtAbstract`.
+  - Refresh tokens rotate, and reusing one revokes the whole grant, even in parallel. A code replayed, even in parallel, revokes its grant too.
+  - `DeleteClient` revokes all the grants of the client and drops its pending authorizations and unused codes.
+  - Access tokens are RFC 9068 JWTs (`typ` `at+jwt`) signed by any mORMot `TJwtAbstract`. The resource server and introspection refuse any other `typ`, and require every RFC 9068 claim, `iat` and `jti` included.
   - A thread-safe in-memory store is included; plug your own behind `IOAuth2Store`.
 - `mormot.ext.oauth2.client`: provider-agnostic client.
   - RFC 8414 discovery, falling back to OpenID Connect discovery.
   - Code flow with PKCE, checking `state` and RFC 9207 `iss`.
-  - Refresh, `client_credentials`, revocation and RFC 7591 registration.
+  - Refresh, `client_credentials`, revocation, RFC 7662 introspection and RFC 7591 registration.
   - A thread-safe token holder that refreshes ahead of expiry.
   - An RFC 8252 loopback receiver for CLI and desktop apps.
 
@@ -43,6 +44,27 @@ begin
 end;
 ```
 `MyLoginAndConsent` receives the validated pending request. It renders a page, then calls `ApproveAuthorization(Pending.Id, Subject, Scope)` or `DenyAuthorization(Pending.Id)`, and redirects the browser to the URL they return.
+Your consent page must HTML-escape `Pending.ClientName`, which the client chose, and should show `OAuth2RedirectHost(Pending.RedirectUri)` beside it, since another client may copy that name.
+
+## Persistent store
+`mormot.ext.oauth2.server.orm` keeps clients, grants and tokens across restarts. `TOAuth2OrmStore` implements `IOAuth2Store` over any `IRestOrm`: SQLite3, external SQL or MongoDB.
+```pascal
+uses
+  mormot.db.raw.sqlite3.static, // or any other SQLite3 engine
+  mormot.ext.oauth2.server, mormot.ext.oauth2.server.orm;
+
+var
+  store: IOAuth2Store;
+...
+  // its own TRestServerDB on a SQLite3 file
+  store := TOAuth2OrmStore.CreateSqlite3('oauth2.db3');
+  // or your own ORM, whose model includes OAuth2OrmClasses
+  // store := TOAuth2OrmStore.Create(MyRestServer.Orm);
+  oauth := TOAuth2Server.Create(settings, OAuth2JwtHS256(MySigningSecret), store);
+```
+- Only hashes of codes, refresh tokens and client secrets are stored.
+- A code, a pending request or a refresh token is used once, even when several processes share the database. Each use inserts a claim row under a unique index, so exactly one caller wins.
+- A refresh token rotation runs in one transaction, and stores the new token before it marks the old one as used.
 
 ## Client quick start
 ```pascal
@@ -86,7 +108,7 @@ The two demos work together: start the server, then run `oauth2.client.demo http
 `test/oauth2.tests.dpr` covers the core, client and server units. It also runs an end-to-end test of the client against the server over HTTP. Every test server listens on `127.0.0.1` only.
 
 ## Not included
-RFC 7662 introspection, DPoP, `private_key_jwt`, an ORM store and OpenID Connect `id_token`.
+DPoP, `private_key_jwt` and OpenID Connect `id_token`.
 
 ## Tested compilers (2026-12-20)
 - Delphi 13.2 Florence (Win64)

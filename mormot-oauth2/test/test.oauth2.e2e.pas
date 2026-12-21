@@ -88,8 +88,9 @@ var
   http: THttpServer;
   resource: TOAuth2ResourceServer;
   config: TOAuth2ClientConfig;
-  client: TOAuth2Client;
+  client, api: TOAuth2Client;
   reg: TOAuth2Registration;
+  i: TOAuth2Introspection;
   auth: TOAuth2Authorization;
   query: RawUtf8;
   t1, t2: TOAuth2TokenResponse;
@@ -101,7 +102,11 @@ begin
   AddRawUtf8(settings.ScopesSupported, 'write');
   settings.DynamicRegistration := true;
   AddRawUtf8(settings.RedirectAllowlist, 'http://127.0.0.1/callback');
+  AddRawUtf8(settings.IntrospectionClients, 'api');
   fServer := TOAuth2Server.Create(settings, OAuth2JwtHS256('e2e test secret'));
+  // a resource server in another process, allowed to introspect
+  fServer.AddClient('api', 'api secret', oamSecretBasic,
+    [ogtClientCredentials], [], []);
   resource := fServer.NewResourceServer(E2E_RESOURCE, ['read', 'write']);
   fServer.OnGrantRevoked := resource.GrantRevoked;
   fServer.OnAuthorize := OnAuthorize;
@@ -116,6 +121,9 @@ begin
     config.Scope := 'read write';
     config.Resource := E2E_RESOURCE;
     client := TOAuth2Client.Create(config);
+    config.ClientId := 'api';
+    config.ClientSecret := 'api secret';
+    api := TOAuth2Client.Create(config);
     try
       // RFC 8414 discovery, then RFC 7591 dynamic registration
       client.Discover;
@@ -159,8 +167,42 @@ begin
       Check(t2.AccessToken <> t1.AccessToken, 'new access token');
       Check(t2.RefreshToken <> t1.RefreshToken, 'rotated refresh token');
       Check(resource.Verify('Bearer ' + t2.AccessToken, ['write'], at) = oeNone);
+      // RFC 7662 introspection by the API, of the issued tokens
+      api.Discover;
+      CheckEqual(api.Config.IntrospectionEndpoint,
+        E2E_ISSUER + '/oauth/introspect');
+      i := api.Introspect(t2.AccessToken, 'access_token');
+      Check(i.Active, 'access token active');
+      CheckEqual(i.TokenType, 'Bearer');
+      CheckEqual(i.Subject, 'alice');
+      CheckEqual(i.ClientId, reg.ClientId);
+      CheckEqual(i.Scope, 'read write');
+      CheckEqual(i.Issuer, E2E_ISSUER);
+      CheckEqual(length(i.Audience), 1);
+      if i.Audience <> nil then
+        CheckEqual(i.Audience[0], E2E_RESOURCE);
+      CheckEqual(i.Jti, at.Jti);
+      Check(i.ExpiresAt > i.IssuedAt);
+      i := api.Introspect(t2.RefreshToken, 'refresh_token');
+      Check(i.Active, 'refresh token active');
+      CheckEqual(i.TokenType, '', 'not an access token');
+      CheckEqual(i.Subject, 'alice');
+      Check(not api.Introspect(t1.RefreshToken).Active, 'rotated refresh token');
+      Check(not api.Introspect('garbage').Active, 'garbage');
+      // a public client may not introspect
+      try
+        client.Introspect(t2.AccessToken);
+        Check(false, 'public client must fail');
+      except
+        on E: EOAuth2 do
+          Check((E.Error = oeInvalidClient) and
+                (E.Status = 401), 'public client refused');
+      end;
       // RFC 7009 revocation ends the grant for every token
       client.Revoke(t2.RefreshToken, 'refresh_token');
+      Check(not api.Introspect(t2.AccessToken).Active, 'revoked access token');
+      Check(not api.Introspect(t2.RefreshToken, 'refresh_token').Active,
+        'revoked refresh token');
       Check(resource.Verify('Bearer ' + t2.AccessToken, [], at) =
         oeInvalidToken, 'revoked');
       try
@@ -171,6 +213,7 @@ begin
           Check(E.Error = oeInvalidGrant);
       end;
     finally
+      api.Free;
       client.Free;
     end;
   finally
