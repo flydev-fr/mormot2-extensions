@@ -58,8 +58,13 @@ type
   // - provides user identity and authorization information
   TMcpAuthContext = packed record
     /// whether the request has been authenticated
+    // - always false by now, since no transport checks any credentials: having
+    //   a session does not prove who the client is
     IsAuthenticated: boolean;
-    /// unique user identifier
+    /// the session of the client, as assigned by the transport
+    // - do not use it as an authorization
+    SessionID: RawUtf8;
+    /// unique user identifier - only set if IsAuthenticated is true
     UserID: RawUtf8;
     /// user display name
     UserName: RawUtf8;
@@ -155,7 +160,6 @@ type
     fServerName: RawUtf8;
     fServerVersion: RawUtf8;
     fProtocolVersion: RawUtf8;
-    function ExtractRequestId(const aRequest: variant): variant;
     function CreateResponse(const aRequestId: variant): variant;
     function CreateErrorResponse(const aRequestId: variant; 
       aErrorCode: integer; const aErrorMsg: RawUtf8): variant;
@@ -304,6 +308,14 @@ type
 /// compute a tools/call result reporting a failure to the model
 function McpToolError(const aText: RawUtf8): variant;
 
+/// parse some JSON object or array received from a client
+// - returns false if there is anything else after the JSON value
+function McpInitJson(var aDoc: TDocVariantData; const aJson: RawUtf8): boolean;
+
+/// the JSON-RPC error code of some content which is not a request
+// - JSONRPC_PARSE_ERROR for invalid JSON, or JSONRPC_INVALID_REQUEST
+function McpJsonErrorCode(const aJson: RawUtf8): integer;
+
 
 implementation
 
@@ -320,6 +332,35 @@ constructor EMcpException.CreateCode(aErrorCode: integer;
 begin
   CreateUtf8(aFormat, aArgs);
   fErrorCode := aErrorCode;
+end;
+
+function McpInitJson(var aDoc: TDocVariantData; const aJson: RawUtf8): boolean;
+var
+  tmp: TSynTempBuffer;
+  next: AnsiChar;
+begin
+  aDoc.Init(JSON_FAST);
+  result := false;
+  if PosExChar(#0, aJson) <> 0 then
+    exit; // the parser would stop there
+  tmp.Init(aJson); // private copy, since InitJsonInPlace() modifies its input
+  try
+    next := #0;
+    result := (aDoc.InitJsonInPlace(tmp.buf, JSON_FAST, @next) <> nil) and
+              (next = #0);
+  finally
+    tmp.Done;
+  end;
+  if not result then
+    aDoc.Clear;
+end;
+
+function McpJsonErrorCode(const aJson: RawUtf8): integer;
+begin
+  if IsValidJson(TrimU(aJson), {strict=}true) then
+    result := JSONRPC_INVALID_REQUEST
+  else
+    result := JSONRPC_PARSE_ERROR;
 end;
 
 function McpToolError(const aText: RawUtf8): variant;
@@ -586,12 +627,6 @@ begin
   fProtocolVersion := MCP_PROTOCOL_VERSION;
 end;
 
-function TMcpJsonRpcProcessor.ExtractRequestId(const aRequest: variant): variant;
-begin
-  with _Safe(aRequest)^ do
-    result := GetValueOrNull('id');
-end;
-
 function TMcpJsonRpcProcessor.CreateResponse(const aRequestId: variant): variant;
 var
   doc: TDocVariantData;
@@ -620,6 +655,7 @@ function TMcpJsonRpcProcessor.ParseRequest(const aJson: RawUtf8;
 var
   doc: PDocVariantData;
   request: variant;
+  i: PtrInt;
 begin
   result := false;
   aMethod := '';
@@ -627,7 +663,8 @@ begin
   aRequestId := Null;
 
   // Parse JSON
-  request := _JsonFast(aJson);
+  if not McpInitJson(TDocVariantData(request), aJson) then
+    exit;
   doc := _Safe(request);
   if not doc.IsObject then
     exit;
@@ -639,9 +676,17 @@ begin
   // Extract params (optional)
   aParams := doc.GetValueOrNull('params');
 
-  // Extract id (optional for notifications)
-  aRequestId := ExtractRequestId(request);
-  
+  // Extract id: only notifications have none, and '' is a valid id
+  i := doc.GetValueIndex('id');
+  if i >= 0 then
+  begin
+    if not (VarIsOrdinal(doc.Values[i]) or
+            VarIsStr(doc.Values[i])) or
+       VarIsType(doc.Values[i], varBoolean) then
+      exit; // the specification requires a string or an integer
+    aRequestId := doc.Values[i];
+  end;
+
   result := true;
 end;
 
@@ -1042,19 +1087,18 @@ begin
   try
     // Parse request
     if not fProcessor.ParseRequest(aRequestJson, method, params, requestId) then
-      if IsValidJson(aRequestJson) then
+      if McpJsonErrorCode(aRequestJson) = JSONRPC_INVALID_REQUEST then
         raise EMcpException.CreateCode(JSONRPC_INVALID_REQUEST,
           'Invalid JSON-RPC request', [])
       else
         raise EMcpException.CreateCode(JSONRPC_PARSE_ERROR,
           'Invalid JSON', []);
 
-    isNotification := VarIsVoid(requestId);
+    isNotification := VarIsEmptyOrNull(requestId);
 
-    // Setup auth context (stub for now)
+    // Setup auth context: nothing is authenticated yet
     FillCharFast(authCtx, SizeOf(authCtx), 0);
-    authCtx.IsAuthenticated := (aSessionId <> '');
-    authCtx.UserID := aSessionId;
+    authCtx.SessionID := aSessionId;
 
     // Dispatch to handler
     if method = 'initialize' then
@@ -1138,11 +1182,14 @@ begin
     
   mimeType := GetMimeContentType(content, Utf8ToString(aFilePath));
 
+  // EmbeddedResource with a BlobResourceContents, as in the MCP schema - the
+  // uri has only the file name, to not disclose the folders of the server
   fileItem := _ObjFast([
     'type', 'resource',
-    'mimeType', mimeType,
-    'data', base64,
-    'fileName', fileName
+    'resource', _ObjFast([
+      'uri', 'file:///' + UrlEncodeName(fileName),
+      'mimeType', mimeType,
+      'blob', base64])
   ]);
   
   fContent.AddItem(fileItem);

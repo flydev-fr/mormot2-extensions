@@ -76,6 +76,12 @@ type
     function GetContent: RawUtf8; override;
   end;
 
+  TAuthTool = class(TMcpToolBase<TCalcParams>)
+  protected
+    function ExecuteTyped(const aParams: TCalcParams;
+      const aAuthCtx: TMcpAuthContext): variant; override;
+  end;
+
   TFailingResource = class(TMcpResourceBase)
   protected
     function GetContent: RawUtf8; override;
@@ -101,6 +107,9 @@ type
     procedure ServerNotActive;
     procedure BadRequests;
     procedure NotificationsNoResponse;
+    procedure RequestIds;
+    procedure TrailingContent;
+    procedure SessionIsNotAuthentication;
     procedure InvalidArguments;
     procedure DateArguments;
     procedure ToolExceptions;
@@ -160,6 +169,21 @@ begin
 end;
 
 { TFailingResource }
+
+function TAuthTool.ExecuteTyped(const aParams: TCalcParams;
+  const aAuthCtx: TMcpAuthContext): variant;
+var
+  builder: TMcpResponseBuilder;
+begin
+  builder := TMcpResponseBuilder.Create;
+  try
+    result := builder.AddText(FormatUtf8('auth=% user=[%] session=[%]',
+      [BOOL_UTF8[aAuthCtx.IsAuthenticated], aAuthCtx.UserID,
+       aAuthCtx.SessionID])).Build;
+  finally
+    builder.Free;
+  end;
+end;
 
 function TFailingResource.GetContent: RawUtf8;
 begin
@@ -411,7 +435,7 @@ procedure TTestMcpCore.ResponseBuilderTextAndFile;
 var
   builder: TMcpResponseBuilder;
   response: variant;
-  doc, contentDoc, itemDoc: PDocVariantData;
+  doc, contentDoc, itemDoc, resDoc: PDocVariantData;
   contentVar, itemVar: variant;
   tmpFile: TFileName;
   content: RawByteString;
@@ -453,11 +477,13 @@ begin
     Check(itemDoc^.GetAsRawUtf8('type', tmp));
     CheckEqual(tmp, 'resource');
     base64 := BinToBase64(content);
-    Check(itemDoc^.GetAsRawUtf8('data', tmp));
-    CheckEqual(tmp, base64);
-    Check(itemDoc^.GetAsRawUtf8('mimeType', tmp));
-    Check(tmp <> '');
-    Check(itemDoc^.GetAsRawUtf8('fileName', tmp));
+    CheckEqual(itemDoc^.Count, 2, 'only type and resource');
+    if CheckFailed(itemDoc^.GetAsDocVariant('resource', resDoc), 'resource') then
+      exit;
+    CheckEqual(resDoc^.U['blob'], base64);
+    Check(resDoc^.U['mimeType'] <> '');
+    CheckEqual(resDoc^.U['uri'],
+      'file:///' + UrlEncodeName(ExtractNameU(StringToUtf8(tmpFile))));
     Check(tmp <> '');
   finally
     DeleteFile(tmpFile);
@@ -696,6 +722,77 @@ begin
     server.Start;
     response := server.ExecuteRequest('{"jsonrpc":"2.0","method":"ping","params":{}}');
     Check(TrimU(response) = '');
+  finally
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpCore.RequestIds;
+var
+  server: TMcpServer;
+
+  function Ping(const aId: RawUtf8): RawUtf8;
+  begin
+    result := server.ExecuteRequest('{"jsonrpc":"2.0","id":' + aId +
+      ',"method":"ping"}');
+  end;
+
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    CheckEqual(Ping('""'), '{"jsonrpc":"2.0","id":"","result":{}}');
+    CheckEqual(Ping('0'), '{"jsonrpc":"2.0","id":0,"result":{}}');
+    CheckEqual(Ping('"a"'), '{"jsonrpc":"2.0","id":"a","result":{}}');
+    CheckEqual(Ping('-9007199254740993'),
+      '{"jsonrpc":"2.0","id":-9007199254740993,"result":{}}');
+    CheckErrorResponse(Ping('null'), JSONRPC_INVALID_REQUEST, '');
+    CheckErrorResponse(Ping('true'), JSONRPC_INVALID_REQUEST, '');
+    CheckErrorResponse(Ping('1.5'), JSONRPC_INVALID_REQUEST, '');
+    CheckErrorResponse(Ping('{}'), JSONRPC_INVALID_REQUEST, '');
+    CheckErrorResponse(Ping('[1]'), JSONRPC_INVALID_REQUEST, '');
+  finally
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpCore.TrailingContent;
+const
+  PING = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+  PONG = '{"jsonrpc":"2.0","id":1,"result":{}}';
+var
+  server: TMcpServer;
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    CheckEqual(server.ExecuteRequest(PING), PONG);
+    CheckEqual(server.ExecuteRequest(' '#13#10 + PING + #13#10#9' '), PONG);
+    CheckErrorResponse(server.ExecuteRequest(PING + 'x'), JSONRPC_PARSE_ERROR, '');
+    CheckErrorResponse(server.ExecuteRequest(PING + PING), JSONRPC_PARSE_ERROR, '');
+    CheckErrorResponse(server.ExecuteRequest(PING + '}'), JSONRPC_PARSE_ERROR, '');
+    CheckErrorResponse(server.ExecuteRequest(PING + #0'x'), JSONRPC_PARSE_ERROR, '');
+    CheckErrorResponse(server.ExecuteRequest(''), JSONRPC_PARSE_ERROR, '');
+    CheckErrorResponse(server.ExecuteRequest('42'), JSONRPC_INVALID_REQUEST, '');
+    CheckErrorResponse(server.ExecuteRequest('[' + PING + ']'),
+      JSONRPC_INVALID_REQUEST, '');
+  finally
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpCore.SessionIsNotAuthentication;
+var
+  server: TMcpServer;
+begin
+  EnsureCalcParamsRtti;
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.RegisterTool(TAuthTool.Create('auth', 'Return the context'));
+    server.Start;
+    Check(PosEx('auth=false user=[] session=[abc]', server.ExecuteRequest(
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"auth",' +
+      '"arguments":{"a":1,"b":2,"enabled":true,"name":"x"}}}', 'abc')) > 0);
   finally
     server.Free;
   end;
