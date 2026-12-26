@@ -141,8 +141,19 @@ end;
 ## Demos
 - `demos/server/oauth2.server.demo [port]`: authorization server and a protected `/api/me` on `http://127.0.0.1:8080`. Dynamic registration is on for loopback clients, and there is one demo user (`demo` / `demo`). Demo only.
 - `demos/client/oauth2.client.demo <issuer> [client_id [client_secret]] [-scope "a b"]`: discovery, dynamic registration when no `client_id` is given, the code flow through the loopback receiver on port 18090, then one refresh.
+- `demos/gmail/oauth2.gmail.demo <client_secret.json> [count | -logout]`: a connector to the Gmail API. It signs in with Google, keeps the refresh token encrypted for the next runs, and lists the last messages of the inbox. `-logout` revokes the token.
 
-The two demos work together: start the server, then run `oauth2.client.demo http://127.0.0.1:8080`.
+The first two demos work together: start the server, then run `oauth2.client.demo http://127.0.0.1:8080`.
+
+To run the Gmail demo:
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the Gmail API.
+2. In "Google Auth platform", fill in the branding, then add your address to the test users.
+3. In "Clients", create a client of type "Desktop app" and download its JSON file. Keep this file out of your repository.
+4. Run `oauth2.gmail.demo <that file>`, and open the displayed URL in your browser.
+
+While an external application is in "Testing", Google expires its refresh tokens after 7 days: the demo then asks to sign in again. A published application needs a verification by Google for the Gmail scopes.
+
+`TGmailConnector`, in this demo, is a base for another provider: change the settings, the scope and the API calls. On Linux, add `mormot.lib.openssl11` to the `uses` of your program, for the TLS connections.
 
 ## Tests
 `test/oauth2.tests.dpr` covers the core, client and server units. It also runs an end-to-end test of the client against the server over HTTP. `test/oauth2.mcp.tests.dpr` covers the MCP unit: add the `src` folder of mormot2-ai to its search path. Every test server listens on `127.0.0.1` only.
