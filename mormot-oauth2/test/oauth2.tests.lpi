@@ -99,7 +99,7 @@
         <PackageName Value="mormot2"/>
       </Item1>
     </RequiredPackages>
-    <Units Count="11">
+    <Units Count="13">
       <Unit0>
         <Filename Value="oauth2.tests.dpr"/>
         <IsPartOfProject Value="True"/>
@@ -144,6 +144,14 @@
         <Filename Value="test.oauth2.hardening.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit10>
+      <Unit11>
+        <Filename Value="..\src\mormot.ext.oauth2.clients.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit11>
+      <Unit12>
+        <Filename Value="test.oauth2.clients.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit12>
     </Units>
   </ProjectOptions>
   <CompilerOptions>

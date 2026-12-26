@@ -104,6 +104,8 @@
         <DCCReference Include="..\src\mormot.ext.oauth2.server.orm.pas"/>
         <DCCReference Include="test.oauth2.orm.pas"/>
         <DCCReference Include="test.oauth2.hardening.pas"/>
+        <DCCReference Include="..\src\mormot.ext.oauth2.clients.pas"/>
+        <DCCReference Include="test.oauth2.clients.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

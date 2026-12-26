@@ -110,13 +110,28 @@ begin
   result.IsDynamic := Dynamic;
   result.CreatedAt := CreatedAt;
   result.UsedAt := 0;
+  result.DocumentFetchedAt := 0;
+  result.DocumentExpiresAt := 0;
+end;
+
+function NewDocument(const Url, Name: RawUtf8;
+  FetchedAt: TUnixTime): TOAuth2ClientInfo;
+begin
+  result := NewClient(Url, true, FetchedAt);
+  result.SecretHash := '';
+  result.AuthMethod := oamNone;
+  result.Name := Name;
+  result.DocumentFetchedAt := FetchedAt;
+  result.DocumentExpiresAt := FetchedAt + 300;
 end;
 
 function NewPending(const Id: RawUtf8;
   ExpiresAt: TUnixTime): TOAuth2PendingAuthorization;
 begin
   result.Id := Id;
+  result.Issuer := ISSUER;
   result.ClientId := 'app';
+  result.ClientIsDocument := true;
   result.ClientName := 'App';
   result.RedirectUri := APP_CB;
   result.State := 'xyz';
@@ -129,6 +144,7 @@ end;
 function NewCode(const Code: RawUtf8; ExpiresAt: TUnixTime): TOAuth2Code;
 begin
   result.Hash := OAuth2TokenHash(Code);
+  result.Issuer := ISSUER;
   result.ClientId := 'app';
   result.RedirectUri := APP_CB;
   result.CodeChallenge := OAuth2PkceChallenge(VERIFIER);
@@ -143,6 +159,7 @@ function NewGrant(const Id, ClientId: RawUtf8;
   ExpiresAt: TUnixTime): TOAuth2Grant;
 begin
   result.Id := Id;
+  result.Issuer := ISSUER;
   result.ClientId := ClientId;
   result.Subject := 'alice';
   result.Resource := MCP;
@@ -391,6 +408,7 @@ var
   ids: TRawUtf8DynArray;
   pend: TOAuth2PendingAuthorization;
   code: TOAuth2Code;
+  grants: TOAuth2GrantDynArray;
 begin
   // clients
   Check(Store.AddClient(NewClient('app', false, T0)), 'add client');
@@ -420,12 +438,35 @@ begin
   Check(Store.DeleteClient('gone'));
   Check(not Store.DeleteClient('gone'), 'deleted once');
   Check(not Store.GetClient('gone', c));
+  // metadata documents: added, then replaced but for CreatedAt and UsedAt
+  Check(not Store.SaveDocument(NewClient('app', true, T0)), 'no document');
+  Check(not Store.SaveDocument(NewDocument('', 'none', T0)), 'no client_id');
+  Check(not Store.SaveDocument(NewDocument('app', 'doc', T0)), 'registered');
+  Check(Store.GetClient('app', c));
+  CheckEqual(c.Name, 'Client app', 'a registered client is left as it was');
+  Check(Store.SaveDocument(NewDocument('https://a.example/id', 'v1', T0)));
+  Check(not Store.GetClient('https://A.example/id', c), 'case-sensitive');
+  Check(Store.GetClient('https://a.example/id', c));
+  CheckEqual(c.Name, 'v1');
+  CheckEqual(c.DocumentFetchedAt, T0);
+  CheckEqual(c.DocumentExpiresAt, T0 + 300);
+  Store.TouchClient('https://a.example/id', T0 + 7);
+  Check(Store.SaveDocument(NewDocument('https://a.example/id', 'v2', T0 + 9)));
+  Check(Store.GetClient('https://a.example/id', c));
+  CheckEqual(c.Name, 'v2', 'replaced');
+  CheckEqual(c.DocumentFetchedAt, T0 + 9);
+  CheckEqual(c.CreatedAt, T0, 'CreatedAt kept');
+  CheckEqual(c.UsedAt, T0 + 7, 'UsedAt kept');
+  Check(not Store.AddClient(NewClient('https://a.example/id', false, T0)));
+  Check(Store.DeleteClient('https://a.example/id'));
   // pending authorizations: retrieved, then taken once
   Check(Store.AddPending(NewPending('p1', T0 + 600)));
   Check(not Store.AddPending(NewPending('p1', T0 + 600)), 'duplicated pending');
   Check(Store.GetPending('p1', p));
   Check(Store.GetPending('p1', p), 'left in the store');
   CheckEqual(p.State, 'xyz');
+  CheckEqual(p.Issuer, ISSUER);
+  Check(p.ClientIsDocument);
   CheckEqual(p.Resource, MCP);
   CheckEqual(OAuth2ScopeJoin(p.Scopes), 'read write');
   CheckEqual(p.ExpiresAt, T0 + 600);
@@ -441,6 +482,7 @@ begin
   Check(not Store.AddCode(NewCode('code1', T0 + 60)), 'duplicated code');
   Check(Store.GetCode(h, k));
   CheckEqual(k.GrantId, '');
+  CheckEqual(k.Issuer, ISSUER);
   CheckEqual(k.Subject, 'alice');
   CheckEqual(k.CodeChallenge, OAuth2PkceChallenge(VERIFIER));
   CheckEqual(OAuth2ScopeJoin(k.Scopes), 'read');
@@ -497,7 +539,18 @@ begin
     'duplicated grant');
   Check(Store.GetGrant('grant1', g));
   CheckEqual(g.ClientId, 'app');
+  CheckEqual(g.Issuer, ISSUER);
   CheckEqual(g.Subject, 'alice');
+  grants := Store.SubjectGrants('alice');
+  CheckEqual(length(grants), 1, 'grants of alice');
+  if grants <> nil then
+  begin
+    CheckEqual(grants[0].Id, 'grant1');
+    CheckEqual(grants[0].Issuer, ISSUER);
+    CheckEqual(OAuth2ScopeJoin(grants[0].Scopes), 'read write');
+  end;
+  Check(Store.SubjectGrants('ALICE') = nil, 'case-sensitive');
+  Check(Store.SubjectGrants('') = nil);
   CheckEqual(g.CreatedAt, T0 - 10);
   CheckEqual(OAuth2ScopeJoin(g.Scopes), 'read write');
   Check(not g.Revoked);
@@ -510,6 +563,7 @@ begin
   CheckEqual(g.ExpiresAt, T0 + 200, 'extended');
   Check(not Store.ExtendGrant('unknown', T0 + 200));
   Check(Store.RevokeGrant('grant1'), 'revoke');
+  Check(Store.SubjectGrants('alice') = nil, 'a revoked grant is not listed');
   Check(not Store.RevokeGrant('grant1'), 'revoked once');
   Check(not Store.RevokeGrant('unknown'));
   Check(Store.ExtendGrant('grant1', T0 + 300));
@@ -961,16 +1015,16 @@ begin
     // the same, at once, from RACE_THREADS threads over both stores
     CheckExtendRace(a, b);
     // the longest client_id accepted by TOAuth2Server, in every table
-    SetLength(id, 256);
-    FillChar(pointer(id)^, 256, ord('x'));
+    SetLength(id, 512);
+    FillChar(pointer(id)^, 512, ord('x'));
     Check(TOrmOAuth2Client.OrmProps.Fields.ByRawUtf8Name('ClientId').
-      FieldWidth >= 256, 'client width');
+      FieldWidth >= 512, 'client width');
     Check(TOrmOAuth2Pending.OrmProps.Fields.ByRawUtf8Name('ClientId').
-      FieldWidth >= 256, 'pending width');
+      FieldWidth >= 512, 'pending width');
     Check(TOrmOAuth2Code.OrmProps.Fields.ByRawUtf8Name('ClientId').
-      FieldWidth >= 256, 'code width');
+      FieldWidth >= 512, 'code width');
     Check(TOrmOAuth2Grant.OrmProps.Fields.ByRawUtf8Name('ClientId').
-      FieldWidth >= 256, 'grant width');
+      FieldWidth >= 512, 'grant width');
     Check(a.AddClient(NewClient(id, true, T0)));
     Check(b.GetClient(id, c));
     CheckEqual(c.ClientId, id);

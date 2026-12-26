@@ -988,6 +988,7 @@ begin
   Check(Active(t.RefreshToken), 'the grant is still active');
   // a refresh token is never active beyond its grant
   g.Id := 'short-grant';
+  g.Issuer := ISSUER;
   g.ClientId := 'public-app';
   g.Subject := 'bob';
   g.Resource := MCP;
