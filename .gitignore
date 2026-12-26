@@ -139,3 +139,6 @@ $RECYCLE.BIN/
 
 # NFS temporary files
 .nfs*
+
+# OAuth client file of Google, for the Gmail demo
+client_secret*.json

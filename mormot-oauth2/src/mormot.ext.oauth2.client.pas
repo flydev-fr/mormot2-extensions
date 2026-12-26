@@ -381,6 +381,7 @@ type
     fSafe: TLightLock;
     fDone: boolean;
     function OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure OnResponded(var Context: TOnHttpServerAfterResponseContext);
   public
     /// bind 127.0.0.1 on aPort - '0' for an ephemeral port
     // - aPath is the path of the redirect URI, '/callback' by default
@@ -391,6 +392,7 @@ type
     destructor Destroy; override;
     /// wait for the redirection, up to aTimeoutMS milliseconds
     // - returns true and its query (without '?') in aQuery, false on timeout
+    // - the browser already has its answer: this instance can be freed at once
     function WaitFor(aTimeoutMS: integer; out aQuery: RawUtf8): boolean;
     /// the redirect URI, e.g. 'http://127.0.0.1:51234/callback'
     property RedirectUri: RawUtf8
@@ -1204,6 +1206,7 @@ begin
   fServer := THttpServer.Create('127.0.0.1:' + aPort, nil, nil, 'oauth2',
     {threadpool=}0, {keepalive=}0, [hsoNoXPoweredHeader, hsoNoStats]);
   fServer.OnRequest := OnRequest;
+  fServer.OnAfterResponse := OnResponded;
   fServer.WaitStarted(10);
   fPort := fServer.Sock.Port;
   fRedirectUri := 'http://127.0.0.1:' + fPort + fPath;
@@ -1239,7 +1242,6 @@ begin
     begin
       fDone := true;
       fQuery := query;
-      fReceived.SetEvent;
     end;
   finally
     fSafe.UnLock;
@@ -1250,6 +1252,15 @@ begin
   Ctxt.OutCustomHeaders := 'Cache-Control: no-store'#13#10 +
     'Referrer-Policy: no-referrer';
   result := HTTP_SUCCESS;
+end;
+
+procedure TOAuth2LoopbackReceiver.OnResponded(
+  var Context: TOnHttpServerAfterResponseContext);
+begin
+  // not from OnRequest: WaitFor's caller may free the server, which would drop
+  // the connection before the browser gets its page
+  if Context.StatusCode = HTTP_SUCCESS then // only set for the redirection
+    fReceived.SetEvent;
 end;
 
 function TOAuth2LoopbackReceiver.WaitFor(aTimeoutMS: integer;

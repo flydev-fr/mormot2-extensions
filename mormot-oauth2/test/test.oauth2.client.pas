@@ -8,6 +8,7 @@ interface
 
 uses
   sysutils,
+  classes,
   mormot.core.base,
   mormot.core.os,
   mormot.core.unicode,
@@ -1004,8 +1005,38 @@ begin
   end;
 end;
 
+type
+  /// play a browser which follows the redirection
+  TBrowserThread = class(TThread)
+  protected
+    procedure Execute; override;
+  public
+    Status: integer;
+  end;
+
+procedure TBrowserThread.Execute;
+var
+  http: THttpClientSocket;
+begin
+  try
+    http := THttpClientSocket.Open('127.0.0.1', '18082');
+    try
+      Status := http.Get('/callback?code=abc');
+      if PosEx('close this window', http.Content) = 0 then
+        Status := 0;
+    finally
+      http.Free;
+    end;
+  except
+    Status := -1;
+  end;
+end;
+
 procedure TTestOAuth2Client.LoopbackReceiver;
 var
+  browser: TBrowserThread;
+  i: integer;
+  ok: boolean;
   receiver: TOAuth2LoopbackReceiver;
   http: THttpClientSocket;
   client: TOAuth2Client;
@@ -1046,6 +1077,22 @@ begin
     end;
   finally
     receiver.Free;
+  end;
+  // the browser gets its page even if the receiver is freed after WaitFor
+  for i := 1 to 20 do
+  begin
+    receiver := TOAuth2LoopbackReceiver.Create('18082');
+    try
+      browser := TBrowserThread.Create(false);
+      ok := receiver.WaitFor(5000, query);
+    finally
+      receiver.Free; // at once: any check before would hide the race
+    end;
+    Check(ok);
+    CheckEqual(query, 'code=abc');
+    browser.WaitFor;
+    CheckEqual(browser.Status, 200);
+    browser.Free;
   end;
 end;
 

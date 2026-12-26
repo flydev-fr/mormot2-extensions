@@ -17,6 +17,9 @@ uses
   mormot.core.unicode,
   mormot.core.text,
   mormot.core.json,
+  {$ifdef OSPOSIX}
+  mormot.lib.openssl11, // for TLS - Windows has its own
+  {$endif OSPOSIX}
   mormot.ext.oauth2,
   mormot.ext.oauth2.client;
 
