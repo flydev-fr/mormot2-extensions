@@ -67,6 +67,8 @@ type
     fResource: TOAuth2ResourceServer;
     fNow: TUnixTime;
     fPending: TOAuth2PendingAuthorization;
+    fPendingSafe: TLightLock; // OnAuthorize is called from several threads
+    fRacePending: array[0..1] of TOAuth2PendingAuthorization;
     fRaceForm, fRaceId: RawUtf8;
     fRaceBodies: TRawUtf8DynArray;
     fRaceWinner: TOAuth2TokenResponse;
@@ -125,10 +127,15 @@ type
     function RunThreads(Count: integer;
       const Work: TOnHardeningWork): TIntegerDynArray;
     function CountOf(const Outcomes: TIntegerDynArray; Value: integer): integer;
+    // run Work as RACE_THREADS threads, each doing Flows whole flows: check that
+    // all succeeded, or tell which step of which thread failed, and how
+    procedure RunFlows(const Work: TOnHardeningWork; Flows: integer);
     function WorkPost(Index: integer): integer;
     function WorkApprove(Index: integer): integer;
+    function WorkAuthorize(Index: integer): integer;
     function WorkFlow(Index: integer): integer;
     function WorkFlowOrPurge(Index: integer): integer;
+    procedure CheckOnAuthorize;
     procedure CheckHostileStore(const Store: IOAuth2Store);
     procedure CheckServerRaces(aGrace: integer);
     procedure CheckTyp(const GrantId: RawUtf8; Iat: TUnixTime);
@@ -168,6 +175,7 @@ const
   FORM_TYPE = 'application/x-www-form-urlencoded';
   INACTIVE_JSON = '{"active":false}';
   RACE_THREADS = 8;
+  RACE_AUTHORIZE = 50000; // calls of OnAuthorize per thread
   // reserved to these tests, on the loopback only
   HTTP_PORT = '18085';
 
@@ -247,6 +255,12 @@ begin
     payload.AddValue('jti', 'forged');
   result := BinToBase64uri(Header) + '.' + BinToBase64uri(payload.ToJson);
   result := result + '.' + TJwtSigner(Jwt).ComputeSignature(result);
+end;
+
+// how many references a string has
+function RefCount(const Text: RawUtf8): integer;
+begin
+  result := PStrRec(PAnsiChar(pointer(Text)) - _STRRECSIZE)^.refCnt;
 end;
 
 // the number of CRLF separated lines of some headers
@@ -403,7 +417,15 @@ procedure TTestOAuth2Hardening.OnAuthorize(Sender: TOAuth2Server;
   const Pending: TOAuth2PendingAuthorization;
   const Request: TOAuth2ServerRequest; var Response: TOAuth2ServerResponse);
 begin
-  fPending := Pending; // of the last request: for the single-thread tests
+  // of the last request: for the single-thread tests - but the races come here
+  // from several threads, and assigning a record is not atomic: without a lock,
+  // its previous strings may be released twice, i.e. while still in use
+  fPendingSafe.Lock;
+  try
+    fPending := Pending;
+  finally
+    fPendingSafe.UnLock;
+  end;
   Response.Status := HTTP_SUCCESS;
   Response.ContentType := 'text/plain';
   Response.Body := Pending.Id; // for the threads
@@ -723,6 +745,22 @@ begin
       inc(result);
 end;
 
+procedure TTestOAuth2Hardening.RunFlows(const Work: TOnHardeningWork;
+  Flows: integer);
+var
+  outcomes: TIntegerDynArray;
+  i: PtrInt;
+begin
+  fFlows := Flows;
+  fFlowsDone := 0;
+  fRaceBodies := nil;
+  SetLength(fRaceBodies, RACE_THREADS);
+  outcomes := RunThreads(RACE_THREADS, Work);
+  for i := 0 to high(outcomes) do
+    CheckUtf8(outcomes[i] = 0, 'thread % failed at step %: %',
+      [i, outcomes[i], fRaceBodies[i]]);
+end;
+
 function TTestOAuth2Hardening.WorkPost(Index: integer): integer;
 var
   r: TOAuth2ServerResponse;
@@ -741,6 +779,42 @@ function TTestOAuth2Hardening.WorkApprove(Index: integer): integer;
 begin
   result := ord(Server(Index).ApproveAuthorization(
     fRaceId, 'alice', 'read') <> '');
+end;
+
+function TTestOAuth2Hardening.WorkAuthorize(Index: integer): integer;
+var
+  req: TOAuth2ServerRequest;
+  r: TOAuth2ServerResponse;
+  n: integer;
+begin
+  // our own callback, with one of two pending authorizations in turn
+  for n := 1 to RACE_AUTHORIZE do
+    OnAuthorize(fServer, fRacePending[(n + Index) and 1], req, r);
+  result := 0;
+end;
+
+procedure TTestOAuth2Hardening.CheckOnAuthorize;
+var
+  refs: array[0..1] of TRawUtf8DynArray;
+  before: array[0..1] of integer;
+  i, n: PtrInt;
+begin
+  // two strings, with more references than the race could ever release by
+  // mistake: their count tells of any such mistake, and nothing is corrupted
+  for i := 0 to 1 do
+  begin
+    fRacePending[i].Id := FormatUtf8('race-pending-%', [i]);
+    SetLength(refs[i], RACE_THREADS * RACE_AUTHORIZE);
+    for n := 0 to high(refs[i]) do
+      refs[i][n] := fRacePending[i].Id;
+  end;
+  for i := 0 to 1 do // after this loop: its temporary strings are counted too
+    before[i] := RefCount(fRacePending[i].Id);
+  CheckEqual(CountOf(RunThreads(RACE_THREADS, WorkAuthorize), 0), RACE_THREADS);
+  fPending.Id := '';
+  for i := 0 to 1 do
+    CheckEqual(RefCount(fRacePending[i].Id), before[i],
+      'OnAuthorize from several threads');
 end;
 
 function TTestOAuth2Hardening.WorkFlow(Index: integer): integer;
@@ -794,6 +868,9 @@ begin
     end;
     result := 0;
   finally
+    if result <> 0 then
+      fRaceBodies[Index] := FormatUtf8('flow % status % body % refresh % ' +
+        'access %', [n, r.Status, r.Body, tok.RefreshToken, tok.AccessToken]);
     LockedInc32(@fFlowsDone);
   end;
 end;
@@ -2864,7 +2941,6 @@ var
   store: TOAuth2CountingStore;
   orm: IOAuth2Store;
   t, t2: TOAuth2TokenResponse;
-  outcomes: TIntegerDynArray;
   code: RawUtf8;
   i: integer;
   start: Int64;
@@ -2932,12 +3008,12 @@ begin
   CheckEqual(store.Grants, 0);
   CheckEqual(store.Tokens, 0);
   CheckEqual(store.Clients, 5);
+  // the callback of these tests is itself safe from several threads
+  for i := 1 to 3 do
+    CheckOnAuthorize;
   // Purge() against whole flows, from several threads
   NewServer(TOAuth2CountingStore.Create);
-  fFlows := 40;
-  fFlowsDone := 0;
-  outcomes := RunThreads(RACE_THREADS, WorkFlowOrPurge);
-  CheckEqual(CountOf(outcomes, 0), RACE_THREADS, 'every flow succeeded');
+  RunFlows(WorkFlowOrPurge, 40);
   Check(not fServer.Store.GetPending('expired-pending-1', fPending), 'purged');
   // hostile keys and values, on every store
   CheckHostileStore(TOAuth2MemoryStore.Create);
@@ -2951,7 +3027,6 @@ procedure TTestOAuth2Hardening.OrmUnderLoad;
 var
   a, b: IOAuth2Store;
   fn: TFileName;
-  outcomes: TIntegerDynArray;
   grace: integer;
 begin
   // two servers, each with its own connection to one SQLite3 file: as two
@@ -2966,10 +3041,7 @@ begin
       NewServer(a, grace * 30);
       fServer2 := NewServerOn(b, grace * 30, false);
       // whole flows, each step on the other server
-      fFlows := 5;
-      fFlowsDone := 0;
-      outcomes := RunThreads(RACE_THREADS, WorkFlow);
-      CheckEqual(CountOf(outcomes, 0), RACE_THREADS, 'every flow succeeded');
+      RunFlows(WorkFlow, 5);
       // one code, one refresh token, sent to both servers at once
       CheckServerRaces(grace * 30);
     finally

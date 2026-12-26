@@ -645,6 +645,8 @@ type
   // returned URL; an already known user may also be approved at once
   // - Request is the original HTTP request, e.g. to read a session cookie
   // - leaving Response.Status = 0 answers an error to the client
+  // - called from the thread of each request, i.e. from several at once: any
+  // state shared by the application needs its own lock
   TOnOAuth2Authorize = procedure(Sender: TOAuth2Server;
     const Pending: TOAuth2PendingAuthorization;
     const Request: TOAuth2ServerRequest;
