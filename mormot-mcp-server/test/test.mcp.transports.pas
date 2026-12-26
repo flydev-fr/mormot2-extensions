@@ -57,6 +57,8 @@ type
       out aTransport: TMcpSseTransport): integer;
     procedure BackupStdIo(out aInput, aOutput: TMcpTextRec);
     procedure RestoreStdIo(const aInput, aOutput: TMcpTextRec);
+    procedure CheckOrigins(aTransport: TMcpTransportBase; aPort: integer;
+      const aUri: RawUtf8);
     function WaitForFileNotEmpty(const aFileName: TFileName;
       aTimeoutMs: integer): boolean;
     function WaitForFileLineCount(const aFileName: TFileName;
@@ -78,6 +80,7 @@ type
     procedure StdioTransportProcess;
     procedure StdioTransportMultiple;
     procedure StdioTransportBadJson;
+    procedure OriginAndHost;
   end;
 
   TTestMcpStreamableTransport = class(TSynTestCase)
@@ -383,12 +386,116 @@ begin
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
     status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
     CheckEqual(status, HTTP_NOCONTENT);
-    Check(PosEx('Access-Control-Allow-Origin', client.Headers) > 0);
+    Check(PosEx('Access-Control-Allow-Origin', client.Headers) = 0);
+    transport.CorsOrigins := '*';
+    status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
+    CheckEqual(status, HTTP_NOCONTENT);
+    Check(PosEx('Access-Control-Allow-Origin: *', client.Headers) > 0);
   finally
     client.Free;
     if transport <> nil then
       transport.Stop;
     transport.Free;
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.CheckOrigins(aTransport: TMcpTransportBase;
+  aPort: integer; const aUri: RawUtf8);
+const
+  PING = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+var
+  client: THttpClientSocket;
+
+  procedure Test(const aOrigin: RawUtf8; aAllowed: boolean);
+  var
+    status: integer;
+    header: RawUtf8;
+  begin
+    if aOrigin <> '' then
+      header := 'Origin: ' + aOrigin;
+    status := client.Post(aUri, PING, JSON_CONTENT_TYPE, HTTP_KEEPALIVE_MS, header);
+    CheckUtf8((status <> HTTP_FORBIDDEN) = aAllowed, '% %: %',
+      [aUri, aOrigin, status]);
+    CheckUtf8((PosEx('Access-Control-Allow-Origin: ' + aOrigin, client.Headers) > 0) =
+      (aAllowed and (aOrigin <> '')), '% cors %', [aUri, aOrigin]);
+  end;
+
+begin
+  CheckEqual(aTransport.Host, '127.0.0.1');
+  client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(aPort));
+  try
+    // default: no web page allowed
+    CheckEqual(aTransport.CorsOrigins, '');
+    Test('', true);
+    Test('http://evil.example', false);
+    Test('http://127.0.0.1:' + UInt32ToUtf8(aPort), false);
+    Test('null', false);
+    // several allowed origins
+    aTransport.CorsOrigins := 'https://one.example, http://localhost:6274';
+    Test('', true);
+    Test('https://one.example', true);
+    Test('http://localhost:6274', true);
+    Test('https://one.example.evil', false);
+    Test('https://one', false);
+    Test('http://one.example', false);
+  finally
+    client.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.OriginAndHost;
+var
+  server: TMcpServer;
+  http: TMcpHttpTransport;
+  sse: TMcpSseTransport;
+  client: THttpClientSocket;
+  port: integer;
+  ips: TRawUtf8DynArray;
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    port := StartHttpTransport(server, http);
+    try
+      CheckOrigins(http, port, '/mcp');
+      // the default binding should not be reachable from another computer
+      ips := GetIPAddresses(tiaIPv4);
+      if (ips <> nil) and
+         (ips[0] <> '127.0.0.1') then
+      begin
+        client := nil;
+        try
+          try
+            client := THttpClientSocket.Open(ips[0], UInt32ToUtf8(port), nlTcp, 1000);
+            Check(false, 'should not listen on ' + Utf8ToString(ips[0]));
+          except
+            on ENetSock do
+              Check(true);
+          end;
+        finally
+          client.Free;
+        end;
+      end;
+    finally
+      http.Free;
+    end;
+    port := StartSseTransport(server, sse);
+    try
+      CheckOrigins(sse, port, '/messages');
+      client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+      try
+        // no stream for a wrong origin
+        CheckEqual(client.Request('/sse', 'GET', HTTP_KEEPALIVE_MS,
+          'Accept: text/event-stream'#13#10'Origin: http://evil.example'),
+          HTTP_FORBIDDEN);
+      finally
+        client.Free;
+      end;
+    finally
+      sse.Free;
+    end;
+  finally
     server.Free;
   end;
 end;
@@ -683,6 +790,7 @@ begin
   try
     server.Start;
     port := StartSseTransport(server, transport);
+    transport.CorsOrigins := '*';
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
     status := client.Request('/sse', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
     CheckEqual(status, HTTP_NOCONTENT);
@@ -1098,6 +1206,7 @@ begin
   try
     server.Start;
     port := StartStreamableTransport(server, transport);
+    transport.CorsOrigins := 'https://allowed.example.com';
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
 
     // Send initialize request
@@ -1106,7 +1215,8 @@ begin
       '{"name":"test","version":"1.0"}}}';
     status := client.Post(transport.Endpoint, request, JSON_CONTENT_TYPE,
       HTTP_KEEPALIVE_MS,
-      'Accept: text/event-stream, application/json');
+      'Accept: text/event-stream, application/json'#13#10 +
+      'Origin: https://allowed.example.com');
     CheckEqual(status, HTTP_SUCCESS, 'initialize status');
 
     // Verify Mcp-Session-Id header in response
@@ -1604,6 +1714,14 @@ begin
       'Accept: text/event-stream, application/json'#13#10 +
       'Origin: https://evil.example.com');
     CheckEqual(status, HTTP_FORBIDDEN, 'wrong origin should return 403');
+    status := client.Request(transport.Endpoint, 'GET', HTTP_KEEPALIVE_MS,
+      'Origin: https://evil.example.com');
+    CheckEqual(status, HTTP_FORBIDDEN, 'also with GET');
+    status := client.Post(transport.Endpoint, request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'Origin: https://allowed.example.com');
+    CheckEqual(status, HTTP_SUCCESS, 'allowed origin');
+    Check(PosEx('Access-Control-Allow-Origin: https://allowed.example.com',
+      client.Headers) > 0, 'allowed cors');
   finally
     client.Free;
     if transport <> nil then
