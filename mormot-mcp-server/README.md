@@ -29,7 +29,8 @@ It calls the server from its own proxy, which sends no `Origin`. A web page whic
 - The HTTP transports only listen on `127.0.0.1`. Set `Host := '0.0.0.0'` to accept other computers.
 - No web page can call the server by default: a request with an `Origin` header gets a 403, as MCP asks for against DNS rebinding. Allow your own pages with `CorsOrigins := 'https://app.example.com,http://localhost:6274'`, or all of them with `'*'`.
 - Clients which are not a browser send no `Origin`, and are accepted.
-- There is no authentication yet: put a reverse proxy in front of a server which is not local.
+- There is no authentication yet: put a reverse proxy in front of a server which is not local. `TMcpAuthContext.IsAuthenticated` is always false, and `SessionID` proves nothing about the client.
+- Request bodies are limited to 16 MB: see `MaximumAllowedContentLength`.
 
 ## Tools
 - All fields of the parameters record are required. Call `MarkOptional(['limit'])` on the tool for the others.
