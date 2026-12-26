@@ -5,6 +5,7 @@ program demo.mcp.stdio;
 {$APPTYPE CONSOLE}
 
 uses
+  {$I mormot.uses.inc}
   sysutils,
   mormot.core.base,
   mormot.core.os,
@@ -37,9 +38,10 @@ begin
     transport := TMcpStdioTransport.Create(server);
     try
       transport.Start;
-      ConsoleWrite('MCP STDIO Demo', ccLightCyan);
-      ConsoleWrite('Status: ready - stdin in, stdout out', ccLightGray);
-      ConsoleWrite('Tip: send one JSON-RPC request per line.', ccLightGray);
+      // stdout is only for MCP messages: write anything else to stderr
+      writeln(ErrOutput, 'MCP STDIO Demo');
+      writeln(ErrOutput, 'Status: ready - stdin in, stdout out');
+      writeln(ErrOutput, 'Tip: send one JSON-RPC request per line.');
       while transport.IsActive do
         Sleep(100);
     finally

@@ -36,6 +36,7 @@ uses
   mormot.core.perf,
   mormot.core.collections,
   mormot.core.threads,
+  mormot.crypt.core,
   mormot.net.sock,
   mormot.net.http,
   mormot.net.server,
@@ -53,6 +54,23 @@ type
     fActive: boolean;
     fPort: integer;
     fHost: RawUtf8;
+    fCorsEnabled: boolean;
+    fCorsOrigins: RawUtf8;
+    fMaximumAllowedContentLength: Int64;
+    /// the 'host:port' to bind
+    function BindAddress: RawUtf8;
+    /// extract the Origin header, and check it against CorsOrigins
+    function OriginAllowed(const aHeaders: RawUtf8; out aOrigin: RawUtf8): boolean;
+    /// the CORS response headers for an allowed origin
+    function CorsHeaders(const aOrigin, aMore: RawUtf8): RawUtf8;
+    /// add the CORS headers to the response
+    // - returns false and a HTTP 403 content if the origin is not allowed
+    function CheckOrigin(Ctxt: THttpServerRequestAbstract;
+      const aMore: RawUtf8): boolean;
+    /// check the MCP-Protocol-Version header, if any
+    // - returns false and a JSON error if this version is not supported: the
+    //   MCP specification requires a HTTP 400 in this case
+    function CheckVersion(Ctxt: THttpServerRequestAbstract): boolean;
   public
     /// initialize with MCP server instance
     constructor Create(aServer: TMcpServer); reintroduce; virtual;
@@ -64,8 +82,27 @@ type
     function IsActive: boolean;
     /// the port number
     property Port: integer read fPort write fPort;
-    /// the host address
+    /// the network interface to listen on
+    // - default is '127.0.0.1', i.e. only the local computer can connect, as
+    //   advised by the MCP specification
+    // - set '0.0.0.0' or '' to listen on all interfaces - then you should add
+    //   some authentication and HTTPS, e.g. with a reverse proxy
     property Host: RawUtf8 read fHost write fHost;
+    /// enable/disable the CORS response headers (default: true)
+    // - the Origin header of the requests is always checked
+    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
+    /// the web origins allowed to connect, as CSV (default: '', i.e. none)
+    // - e.g. 'https://app.example.com,http://localhost:6274'
+    // - the MCP specification requires to check the Origin header, to prevent
+    //   DNS rebinding attacks from a web page: any other origin gets a HTTP 403
+    // - clients which are not web browsers send no Origin, and are accepted
+    // - '*' accepts any web page: never use it on a server without authentication
+    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
+    /// the biggest request body accepted over HTTP, in bytes (default: 16 MB)
+    // - anything bigger gets a HTTP 413, before being loaded in memory
+    // - set 0 for no limit - to be set before Start
+    property MaximumAllowedContentLength: Int64
+      read fMaximumAllowedContentLength write fMaximumAllowedContentLength;
   end;
 
 
@@ -80,9 +117,6 @@ type
   private
     fHttpServer: THttpAsyncServer;
     fEndpoint: RawUtf8;
-    fCorsEnabled: boolean;
-    fCorsOrigins: RawUtf8;
-    procedure SetCorsHeaders(var Ctxt: THttpServerRequest);
   public
     /// initialize HTTP transport
     constructor Create(aServer: TMcpServer); override;
@@ -94,10 +128,6 @@ type
     procedure Stop; override;
     /// the endpoint path for MCP requests (default: '/mcp')
     property Endpoint: RawUtf8 read fEndpoint write fEndpoint;
-    /// enable/disable CORS support
-    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
-    /// allowed CORS origins ('*' for all)
-    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
 
   published
     // all service URI are implemented by these published methods using RTTI
@@ -140,14 +170,12 @@ type
     fSessions: IKeyValue<RawUtf8, TMcpSseSession>;  // sessionId -> TMcpSseSession
     fSseEndpoint: RawUtf8;
     fMessagesEndpoint: RawUtf8;
-    fCorsEnabled: boolean;
-    fCorsOrigins: RawUtf8;
     function MatchesSseEndpoint(const aUrl: RawUtf8): boolean;
     function AcceptsEventStream(const aHeaders: RawUtf8): boolean;
-    function BuildSseHeaders: RawUtf8;
+    function BuildSseHeaders(const aOrigin: RawUtf8): RawUtf8;
     function BuildSseEvent(const aEvent, aData: RawUtf8): RawUtf8;
     function BuildSseChunk(const aData: RawUtf8): RawUtf8;
-    function BuildSseResponse(const aSessionId: RawUtf8;
+    function BuildSseResponse(const aSessionId, aOrigin: RawUtf8;
       const aQueued: TRawUtf8DynArray): RawUtf8;
     function TrySendSessionMessage(aSession: TMcpSseSession;
       const aMessage: RawUtf8): boolean;
@@ -161,7 +189,6 @@ type
     function OnSseOptions(Ctxt: THttpServerRequestAbstract): cardinal;
     function OnMessagesOptions(Ctxt: THttpServerRequestAbstract): cardinal;
 
-    procedure SetCorsHeaders(var Ctxt: THttpServerRequestAbstract);
     function GetOrCreateSession(const aSessionId: RawUtf8): TMcpSseSession;
     procedure CleanupExpiredSessions;
   public
@@ -179,10 +206,6 @@ type
     property SseEndpoint: RawUtf8 read fSseEndpoint write fSseEndpoint;
     /// messages endpoint path (default: '/messages')
     property MessagesEndpoint: RawUtf8 read fMessagesEndpoint write fMessagesEndpoint;
-    /// enable/disable CORS support
-    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
-    /// allowed CORS origins
-    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
   end;
 
 
@@ -245,12 +268,8 @@ type
     fSessions: IKeyValue<RawUtf8, TMcpStreamableSession>;
     FSafe: IAutoLocker;
     fEndpoint: RawUtf8;
-    fCorsEnabled: boolean;
-    fCorsOrigins: RawUtf8;
     fOnStreamCall: TMcpStreamCall;
     // -- helper methods --
-    procedure SetCorsHeaders(var Ctxt: THttpServerRequest);
-    function ValidateOrigin(var Ctxt: THttpServerRequest): boolean;
     function ExtractSessionId(var Ctxt: THttpServerRequest): RawUtf8;
     function GetOrCreateSession(const aSessionId: RawUtf8): TMcpStreamableSession;
     procedure RemoveSession(const aSessionId: RawUtf8);
@@ -270,7 +289,6 @@ type
     procedure StreamDeferredResponse(const aWrite: TMcpRawWrite;
       const aBody, aOutHeaders: RawUtf8);
     // -- protocol version patching --
-    function PatchProtocolVersion(const aJson: RawUtf8): RawUtf8;
     // -- explicit route callback for DELETE (TOnHttpServerRequest signature) --
     function OnDelete(Ctxt: THttpServerRequestAbstract): cardinal;
   public
@@ -284,10 +302,6 @@ type
     procedure Stop; override;
     /// the endpoint path (default: '/mcp')
     property Endpoint: RawUtf8 read fEndpoint write fEndpoint;
-    /// enable/disable CORS support (default: true)
-    property CorsEnabled: boolean read fCorsEnabled write fCorsEnabled;
-    /// allowed CORS origins (default: '*')
-    property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
     /// optional hook to stream a request token-by-token (see TMcpStreamCall)
     // - when assigned and it returns true for a given request, the transport
     //   emits the intermediate events it pushed plus its final response;
@@ -355,7 +369,83 @@ begin
   fServer := aServer;
   fActive := false;
   fPort := 3000;
-  fHost := 'localhost';
+  fHost := '127.0.0.1';
+  fCorsEnabled := true;
+  fMaximumAllowedContentLength := 16 shl 20;
+end;
+
+function TMcpTransportBase.BindAddress: RawUtf8;
+begin
+  result := ToUtf8(fPort);
+  if IdemPropNameU(fHost, 'localhost') then
+    result := '127.0.0.1:' + result
+  else if fHost <> '' then
+    result := fHost + ':' + result;
+end;
+
+function TMcpTransportBase.OriginAllowed(const aHeaders: RawUtf8;
+  out aOrigin: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+  len: PtrInt;
+  allowed: RawUtf8;
+begin
+  result := true;
+  p := FindNameValuePointer(pointer(aHeaders), 'ORIGIN:', len);
+  if p <> nil then
+    FastSetString(aOrigin, p, len);
+  TrimSelf(aOrigin);
+  if (aOrigin = '') or // not a web browser
+     (fCorsOrigins = '*') then
+    exit;
+  p := pointer(fCorsOrigins);
+  while p <> nil do
+  begin
+    GetNextItemTrimed(p, ',', allowed);
+    if (allowed <> '') and
+       (LowerCaseU(allowed) = LowerCaseU(aOrigin)) then
+      exit;
+  end;
+  result := false;
+end;
+
+function TMcpTransportBase.CorsHeaders(const aOrigin, aMore: RawUtf8): RawUtf8;
+begin
+  result := '';
+  if not fCorsEnabled then
+    exit;
+  if fCorsOrigins = '*' then
+    result := 'Access-Control-Allow-Origin: *'#13#10 + aMore
+  else if aOrigin <> '' then
+    result := 'Access-Control-Allow-Origin: ' + aOrigin + #13#10 +
+              'Vary: Origin'#13#10 + aMore;
+end;
+
+function TMcpTransportBase.CheckOrigin(Ctxt: THttpServerRequestAbstract;
+  const aMore: RawUtf8): boolean;
+var
+  origin: RawUtf8;
+begin
+  result := OriginAllowed(Ctxt.InHeaders, origin);
+  if result then
+    Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + CorsHeaders(origin, aMore)
+  else
+    Ctxt.SetOutJson('{"jsonrpc":"2.0","error":{"code":-32600,' +
+      '"message":"Origin not allowed"}}');
+end;
+
+function TMcpTransportBase.CheckVersion(Ctxt: THttpServerRequestAbstract): boolean;
+var
+  version: RawUtf8;
+begin
+  result := true;
+  if not FindNameValue(Ctxt.InHeaders, 'MCP-PROTOCOL-VERSION:', version) or
+     McpVersionSupported(TrimU(version)) then
+    exit;
+  Ctxt.SetOutJson('{"jsonrpc":"2.0","id":null,"error":{"code":%,"message":' +
+    '"Unsupported protocol version: use %"}}', [JSONRPC_INVALID_REQUEST,
+    McpVersionsText]);
+  result := false;
 end;
 
 function TMcpTransportBase.IsActive: boolean;
@@ -380,7 +470,7 @@ var
   serv: TMcpSseAsyncServer;
   transport: TMcpSseTransport;
   session: TMcpSseSession;
-  sessionId: RawUtf8;
+  sessionId, origin: RawUtf8;
   queued: TRawUtf8DynArray;
   response: RawUtf8;
 begin
@@ -393,8 +483,9 @@ begin
   if (transport = nil) or
      (fHttp.CommandMethod <> 'GET') or
      not transport.MatchesSseEndpoint(fHttp.CommandUri) or
-     not transport.AcceptsEventStream(fHttp.Headers) then
-    exit;
+     not transport.AcceptsEventStream(fHttp.Headers) or
+     not transport.OriginAllowed(fHttp.Headers, origin) then
+    exit; // e.g. OnSseConnect() will return HTTP 403 for a wrong origin
 
   sessionId := ToUtf8(RandomGuid);
   session := transport.GetOrCreateSession(sessionId);
@@ -402,10 +493,10 @@ begin
   fSessionId := sessionId;
 
   queued := session.DequeueMessages;
-  response := transport.BuildSseResponse(sessionId, queued);
+  response := transport.BuildSseResponse(sessionId, origin, queued);
 
   fHttp.State := hrsUpgraded;
-  include(fInternalFlags, ifSeparateWLock); // allow async writes while idle
+  SetFlag(fSeparateWLock); // allow async writes while idle
   if not fOwner.WriteString(self, response, 1000) then
     result := HTTP_BADREQUEST;
 end;
@@ -449,8 +540,6 @@ constructor TMcpHttpTransport.Create(aServer: TMcpServer);
 begin
   inherited Create(aServer);
   fEndpoint := '/mcp';
-  fCorsEnabled := true;
-  fCorsOrigins := '*';
 end;
 
 destructor TMcpHttpTransport.Destroy;
@@ -459,24 +548,19 @@ begin
   inherited;
 end;
 
-procedure TMcpHttpTransport.SetCorsHeaders(var Ctxt: THttpServerRequest);
-begin
-  if not fCorsEnabled then
-    exit;
-    
-  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
-    'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, GET, OPTIONS' + #13#10 +
-    'Access-Control-Allow-Headers: Content-Type' + #13#10 +
-    'Access-Control-Max-Age: 86400' + #13#10;
-end;
+const
+  HTTP_CORS =
+    'Access-Control-Allow-Methods: POST, GET, OPTIONS'#13#10 +
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Protocol-Version'#13#10 +
+    'Access-Control-Max-Age: 86400'#13#10;
 
 function TMcpHttpTransport.mcp(ctxt: THttpServerRequest): cardinal;
 var
   requestBody, responseBody: RawUtf8;
 begin
-  // Set CORS headers
-  SetCorsHeaders(Ctxt);
+  // Set CORS headers, and refuse any unexpected web origin
+  if not CheckOrigin(Ctxt, HTTP_CORS) then
+    exit(HTTP_FORBIDDEN);
 
   // Handle OPTIONS preflight
   if Ctxt.Method = 'OPTIONS' then
@@ -495,6 +579,9 @@ begin
     Ctxt.SetOutJson('{"error":"Only POST method supported"}');
     exit(HTTP_BADREQUEST);
   end;
+
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
 
   // Read request body
   requestBody := Ctxt.InContent;
@@ -516,7 +603,7 @@ begin
 
   // Create and start HTTP server
   fHttpServer := THttpAsyncServer.Create(
-    ToUtf8(fPort), nil, nil, 'mcp', 32,
+    BindAddress, nil, nil, 'mcp', 32,
     5 * 60 * 1000,         // 5 minutes keep alive connections
     [hsoNoXPoweredHeader,  // not needed for a benchmark
      //hsoHeadersInterning,  // reduce memory contention for /plaintext and /json
@@ -533,6 +620,7 @@ begin
   //    fHttpServer.Async.SetCpuAffinity(pin2Core);
   fHttpServer.HttpQueueLength := 10000; // needed e.g. from wrk/ab benchmarks
   fHttpServer.ServerName := 'MMCP-HTTP';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
   // use default routing using RTTI on the TRawAsyncServer published methods
   fHttpServer.Route.RunMethods(
     [urmGet, urmPost, urmOptions, urmPut, urmDelete, urmPatch], self);
@@ -605,8 +693,6 @@ begin
   inherited Create(aServer);
   fSseEndpoint := '/sse';
   fMessagesEndpoint := '/messages';
-  fCorsEnabled := true;
-  fCorsOrigins := '*';
   fSessions := Collections.NewPlainKeyValue<RawUtf8, TMcpSseSession>;{(
     [kvoThreadSafe], 60);}
 end;
@@ -619,16 +705,10 @@ begin
   inherited;
 end;
 
-procedure TMcpSseTransport.SetCorsHeaders(var Ctxt: THttpServerRequestAbstract);
-begin
-  if not fCorsEnabled then
-    exit;
-    
-  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
-    'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, GET, OPTIONS' + #13#10 +
-    'Access-Control-Allow-Headers: Content-Type' + #13#10;
-end;
+const
+  SSE_CORS =
+    'Access-Control-Allow-Methods: POST, GET, OPTIONS'#13#10 +
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Protocol-Version'#13#10;
 
 function TMcpSseTransport.MatchesSseEndpoint(const aUrl: RawUtf8): boolean;
 var
@@ -665,7 +745,7 @@ begin
   result := PosEx('text/event-stream', value) > 0;
 end;
 
-function TMcpSseTransport.BuildSseHeaders: RawUtf8;
+function TMcpSseTransport.BuildSseHeaders(const aOrigin: RawUtf8): RawUtf8;
 begin
   result :=
     'HTTP/1.1 200 OK'#13#10 +
@@ -673,13 +753,9 @@ begin
     'Cache-Control: no-cache'#13#10 +
     'Connection: keep-alive'#13#10 +
     'X-Accel-Buffering: no'#13#10 +
-    'Transfer-Encoding: chunked'#13#10;
-  if fCorsEnabled then
-    result := result +
-      'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-      'Access-Control-Allow-Methods: POST, GET, OPTIONS' + #13#10 +
-      'Access-Control-Allow-Headers: Content-Type' + #13#10;
-  result := result + #13#10;
+    'Transfer-Encoding: chunked'#13#10 +
+    CorsHeaders(aOrigin, SSE_CORS) +
+    #13#10;
 end;
 
 function TMcpSseTransport.BuildSseEvent(const aEvent, aData: RawUtf8): RawUtf8;
@@ -712,14 +788,14 @@ begin
     aData + #13#10;
 end;
 
-function TMcpSseTransport.BuildSseResponse(const aSessionId: RawUtf8;
+function TMcpSseTransport.BuildSseResponse(const aSessionId, aOrigin: RawUtf8;
   const aQueued: TRawUtf8DynArray): RawUtf8;
 var
   i: integer;
   endpointUrl: RawUtf8;
   payload: RawUtf8;
 begin
-  result := BuildSseHeaders;
+  result := BuildSseHeaders(aOrigin);
   endpointUrl := FormatUtf8('%?session_id=%', [fMessagesEndpoint, aSessionId]);
   payload := BuildSseEvent('endpoint', endpointUrl);
   result := result + BuildSseChunk(payload);
@@ -835,7 +911,8 @@ var
   handshake: RawUtf8;
 begin
   // Set SSE headers
-  SetCorsHeaders(Ctxt);
+  if not CheckOrigin(Ctxt, SSE_CORS) then
+    exit(HTTP_FORBIDDEN);
   Ctxt.OutContentType := 'text/event-stream';
   Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
     'Cache-Control: no-cache' + #13#10 +
@@ -861,8 +938,9 @@ var
   sessionId, requestBody, responseBody: RawUtf8;
   session: TMcpSseSession;
 begin
-  // Set CORS headers
-  SetCorsHeaders(Ctxt);
+  // Set CORS headers, and refuse any unexpected web origin
+  if not CheckOrigin(Ctxt, SSE_CORS) then
+    exit(HTTP_FORBIDDEN);
 
   // Get session ID from query (accept both session_id and sessionId)
   Ctxt.UrlParam('SESSION_ID=', sessionId);
@@ -880,6 +958,9 @@ begin
     Ctxt.SetOutJson('{"error":"Session not found"}');
     exit(HTTP_NOTFOUND);
   end;
+
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
 
   // Read request
   requestBody := Ctxt.InContent;
@@ -899,14 +980,18 @@ end;
 
 function TMcpSseTransport.OnSseOptions(Ctxt: THttpServerRequestAbstract): cardinal;
 begin
-  SetCorsHeaders(Ctxt);
-  result := HTTP_NOCONTENT;
+  if CheckOrigin(Ctxt, SSE_CORS) then
+    result := HTTP_NOCONTENT
+  else
+    result := HTTP_FORBIDDEN;
 end;
 
 function TMcpSseTransport.OnMessagesOptions(Ctxt: THttpServerRequestAbstract): cardinal;
 begin
-  SetCorsHeaders(Ctxt);
-  result := HTTP_NOCONTENT;
+  if CheckOrigin(Ctxt, SSE_CORS) then
+    result := HTTP_NOCONTENT
+  else
+    result := HTTP_FORBIDDEN;
 end;
 
 procedure TMcpSseTransport.PushNotification(const aSessionId, aNotification: RawUtf8);
@@ -925,7 +1010,7 @@ begin
 
   // Create and start HTTP server
   fHttpServer := TMcpSseAsyncServer.Create(
-    ToUtf8(fPort), nil, nil, 'mcp', 32,
+    BindAddress, nil, nil, 'mcp', 32,
     5 * 60 * 1000,         // 5 minutes keep alive connections
     [hsoNoXPoweredHeader,  // not needed for a benchmark
      //hsoHeadersInterning,  // reduce memory contention for /plaintext and /json
@@ -938,6 +1023,7 @@ begin
      hsoIncludeDateHeader  // required by TFB General Test Requirements #5
     ]);
   fHttpServer.ServerName := 'MMCP-SSE';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
 
   TMcpSseAsyncServer(fHttpServer).Transport := self;
 
@@ -1042,8 +1128,6 @@ begin
   inherited Create(aServer);
   FSafe := TAutoLocker.Create;
   fEndpoint := '/mcp';
-  fCorsEnabled := true;
-  fCorsOrigins := '*';
   // thread-safe session map with 30-minute expiration
   fSessions := Collections.NewPlainKeyValue<RawUtf8, TMcpStreamableSession>(
     [kvoThreadCriticalSection, kvoThreadSafe], 30 * 60);
@@ -1071,7 +1155,7 @@ begin
   if fActive then
     exit;
   fHttpServer := TMcpStreamableAsyncServer.Create(
-    ToUtf8(fPort), nil, nil, 'mcp-streamable', 32,
+    BindAddress, nil, nil, 'mcp-streamable', 32,
     5 * 60 * 1000,
     [hsoNoXPoweredHeader,
      hsoNoStats,
@@ -1084,6 +1168,7 @@ begin
   TMcpStreamableAsyncServer(fHttpServer).Transport := self;
   fHttpServer.HttpQueueLength := 10000;
   fHttpServer.ServerName := 'MMCP-Streamable';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
   // RTTI-based route publishing: the published 'mcp' method handles /mcp
   // for GET, POST, OPTIONS, PUT, PATCH (not DELETE — RTTI doesn't route it)
   fHttpServer.Route.RunMethods(
@@ -1109,6 +1194,14 @@ begin
   fActive := false;
 end;
 
+const
+  STREAMABLE_CORS =
+    'Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS'#13#10 +
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id, ' +
+      'Mcp-Protocol-Version'#13#10 +
+    'Access-Control-Expose-Headers: Mcp-Session-Id'#13#10 +
+    'Access-Control-Max-Age: 86400'#13#10;
+
 function TMcpStreamableHttpTransport.mcp(Ctxt: THttpServerRequest): cardinal;
 var
   sessionId, body, contentType: RawUtf8;
@@ -1121,8 +1214,9 @@ var
   method: RawUtf8;
   itemJson: RawUtf8;
 begin
-  // --- CORS headers on every response ---
-  SetCorsHeaders(Ctxt);
+  // --- Origin validation (DNS rebinding protection) and CORS headers ---
+  if not CheckOrigin(Ctxt, STREAMABLE_CORS) then
+    exit(HTTP_FORBIDDEN);
 
   // --- OPTIONS: CORS preflight ---
   if Ctxt.Method = 'OPTIONS' then
@@ -1132,9 +1226,8 @@ begin
   if Ctxt.Method = 'GET' then
     exit(HTTP_NOTALLOWED);
 
-  // --- Origin validation (DNS rebinding protection) ---
-  if not ValidateOrigin(Ctxt) then
-    exit(HTTP_FORBIDDEN);
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
 
   // --- DELETE: session termination ---
   if Ctxt.Method = 'DELETE' then
@@ -1160,10 +1253,8 @@ begin
     exit(415); // Unsupported Media Type
 
   // --- Parse body: detect batch (array) vs single message (object) ---
-  // Use InitJson (not InitJsonInPlace) because InContent may be a shared
-  // reference-counted string — modifying it in-place causes EInvalidPointer.
   body := Ctxt.InContent;
-  doc.InitJson(body, JSON_FAST);
+  McpInitJson(doc, body);
 
   // Normalize: wrap single message in an array for uniform processing.
   // The transport parses batches itself and delegates individual messages
@@ -1175,10 +1266,15 @@ begin
     // Copy the single object to a local variant BEFORE reinitializing doc,
     // to avoid memory corruption (doc would be destroyed while still being read)
     singleItem := variant(doc);
+    doc.Clear; // InitArray() does not release the previous values
     doc.InitArray([singleItem], JSON_FAST);
   end;
   if not doc.IsArray or (doc.Count = 0) then
+  begin
+    Ctxt.SetOutJson('{"jsonrpc":"2.0","id":null,"error":{"code":%,' +
+      '"message":"Invalid JSON-RPC request"}}', [McpJsonErrorCode(body)]);
     exit(HTTP_BADREQUEST);
+  end;
 
   // --- Classify messages and detect if any are requests ---
   hasRequest := false;
@@ -1189,7 +1285,7 @@ begin
     // A request has 'method' and 'id'; a notification has 'method' but no 'id'
     if item^.GetAsRawUtf8('method', method) then
     begin
-      if not VarIsVoid(item^.GetValueOrNull('id')) then
+      if item^.GetValueIndex('id') >= 0 then
       begin
         hasRequest := true;
         if method = 'initialize' then
@@ -1267,43 +1363,6 @@ function TMcpStreamableHttpTransport.OnDelete(
 begin
   // Delegate to the published mcp method via THttpServerRequest downcast
   result := mcp(Ctxt as THttpServerRequest);
-end;
-
-procedure TMcpStreamableHttpTransport.SetCorsHeaders(var Ctxt: THttpServerRequest);
-begin
-  if not fCorsEnabled then
-    exit;
-  Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders +
-    'Access-Control-Allow-Origin: ' + fCorsOrigins + #13#10 +
-    'Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS' + #13#10 +
-    'Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id' + #13#10 +
-    'Access-Control-Expose-Headers: Mcp-Session-Id' + #13#10 +
-    'Access-Control-Max-Age: 86400' + #13#10;
-end;
-
-function TMcpStreamableHttpTransport.ValidateOrigin(
-  var Ctxt: THttpServerRequest): boolean;
-var
-  origin: RawUtf8;
-  p: PUtf8Char;
-  len: PtrInt;
-begin
-  // If CORS allows all origins, accept everything
-  if fCorsOrigins = '*' then
-    exit(true);
-  // Extract Origin header — Origin is a custom header that stays in InHeaders
-  // (mORMot only filters standard headers like Content-Type, Accept, etc.)
-  origin := '';
-  p := FindNameValuePointer(pointer(Ctxt.InHeaders), 'ORIGIN: ', len);
-  if p = nil then
-    p := FindNameValuePointer(pointer(Ctxt.InHeaders), 'ORIGIN:', len);
-  if p <> nil then
-    FastSetString(origin, p, len);
-  // Missing Origin is accepted (non-browser clients like CLI tools don't send it)
-  if origin = '' then
-    exit(true);
-  // Check against configured origins
-  result := origin = fCorsOrigins;
 end;
 
 function TMcpStreamableHttpTransport.ExtractSessionId(
@@ -1435,10 +1494,11 @@ begin
     fSessions.TryGetValue(sessionId, session);
 
   // Re-parse the request body (same normalization as mcp()).
-  doc.InitJson(aBody, JSON_FAST);
+  McpInitJson(doc, aBody);
   if doc.IsObject then
   begin
     singleItem := variant(doc);
+    doc.Clear; // InitArray() does not release the previous values
     doc.InitArray([singleItem], JSON_FAST);
   end;
 
@@ -1466,7 +1526,7 @@ begin
       if not item^.GetAsRawUtf8('method', method) then
         continue; // skip responses (no 'method' field)
       itemJson := item^.ToJson;
-      if VarIsVoid(item^.GetValueOrNull('id')) then
+      if item^.GetValueIndex('id') < 0 then
       begin
         // notification: process silently, no SSE event
         fServer.ExecuteRequest(itemJson, sessionId);
@@ -1477,13 +1537,23 @@ begin
       handled := false;
       responseJson := '';
       if Assigned(fOnStreamCall) then
+      try
         handled := fOnStreamCall(itemJson, sessionId, emitter, responseJson);
-      if not handled then
-      begin
-        responseJson := fServer.ExecuteRequest(itemJson, sessionId);
-        if method = 'initialize' then
-          responseJson := PatchProtocolVersion(responseJson);
+      except
+        on E: Exception do
+        begin
+          // the HTTP headers are already sent: always return a response
+          handled := true;
+          responseJson := VariantToUtf8(_ObjFast([
+            'jsonrpc', '2.0',
+            'id', item^.GetValueOrNull('id'),
+            'error', _ObjFast([
+              'code', JSONRPC_INTERNAL_ERROR,
+              'message', StringToUtf8(E.Message)])]));
+        end;
       end;
+      if not handled then
+        responseJson := fServer.ExecuteRequest(itemJson, sessionId);
       // final SSE event with the JSON-RPC response for this request
       if responseJson <> '' then
       begin
@@ -1497,21 +1567,6 @@ begin
 
   // terminating zero-length chunk closes the chunked body
   aWrite('0'#13#10#13#10);
-end;
-
-function TMcpStreamableHttpTransport.PatchProtocolVersion(
-  const aJson: RawUtf8): RawUtf8;
-begin
-  // Post-process the initialize response to replace the protocol version.
-  // This is done at the transport layer to avoid changing TMcpServer or
-  // TMcpJsonRpcProcessor interfaces. The server returns '2024-11-05' by default;
-  // the Streamable HTTP transport patches it to '2025-03-26' because this
-  // transport implements the newer spec version.
-  // We anchor the replacement to the exact JSON key-value pair to avoid
-  // accidentally replacing date strings elsewhere in the response.
-  result := StringReplaceAll(aJson,
-    '"protocolVersion":"' + MCP_PROTOCOL_VERSION + '"',
-    '"protocolVersion":"' + MCP_PROTOCOL_VERSION_20250326 + '"');
 end;
 
 
@@ -1533,8 +1588,6 @@ end;
 
 destructor TMcpStreamableSession.Destroy;
 begin
-  ConsoleWrite('Destroying session');
-      
   inherited;
 end;
 

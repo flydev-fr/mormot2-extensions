@@ -57,6 +57,10 @@ type
       out aTransport: TMcpSseTransport): integer;
     procedure BackupStdIo(out aInput, aOutput: TMcpTextRec);
     procedure RestoreStdIo(const aInput, aOutput: TMcpTextRec);
+    procedure CheckOrigins(aTransport: TMcpTransportBase; aPort: integer;
+      const aUri: RawUtf8);
+    procedure CheckBodyLimit(aTransport: TMcpTransportBase; aPort: integer;
+      const aUri: RawUtf8);
     function WaitForFileNotEmpty(const aFileName: TFileName;
       aTimeoutMs: integer): boolean;
     function WaitForFileLineCount(const aFileName: TFileName;
@@ -78,6 +82,8 @@ type
     procedure StdioTransportProcess;
     procedure StdioTransportMultiple;
     procedure StdioTransportBadJson;
+    procedure OriginAndHost;
+    procedure BodyLimit;
   end;
 
   TTestMcpStreamableTransport = class(TSynTestCase)
@@ -95,6 +101,7 @@ type
     procedure InvalidSessionId;
     procedure GetReturns405;
     procedure OriginValidation;
+    procedure InvalidBody;
     procedure MissingAcceptHeader;
     procedure WrongContentType;
     procedure PostStreamsChunked;
@@ -354,7 +361,14 @@ begin
     resultDoc := _Safe(resultVar);
     Check(resultDoc^.IsObject);
     Check(resultDoc^.GetAsRawUtf8('protocolVersion', tmp));
-    CheckEqual(tmp, MCP_PROTOCOL_VERSION);
+    CheckEqual(tmp, '2025-03-26');
+    // the version header is checked if there is one
+    request := '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+    CheckEqual(client.Post('/mcp', request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'MCP-Protocol-Version: 2025-11-25'), HTTP_SUCCESS);
+    CheckEqual(client.Post('/mcp', request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'MCP-Protocol-Version: 2026-07-28'), HTTP_BADREQUEST);
+    Check(PosEx('2025-11-25, 2025-06-18', client.Content) > 0);
     capsDoc := _Safe(resultDoc^.GetValueOrNull('capabilities'));
     Check(capsDoc^.IsObject);
   finally
@@ -383,12 +397,196 @@ begin
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
     status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
     CheckEqual(status, HTTP_NOCONTENT);
-    Check(PosEx('Access-Control-Allow-Origin', client.Headers) > 0);
+    Check(PosEx('Access-Control-Allow-Origin', client.Headers) = 0);
+    transport.CorsOrigins := '*';
+    status := client.Request('/mcp', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
+    CheckEqual(status, HTTP_NOCONTENT);
+    Check(PosEx('Access-Control-Allow-Origin: *', client.Headers) > 0);
   finally
     client.Free;
     if transport <> nil then
       transport.Stop;
     transport.Free;
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.CheckOrigins(aTransport: TMcpTransportBase;
+  aPort: integer; const aUri: RawUtf8);
+const
+  PING = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+var
+  client: THttpClientSocket;
+
+  procedure Test(const aOrigin: RawUtf8; aAllowed: boolean);
+  var
+    status: integer;
+    header: RawUtf8;
+  begin
+    if aOrigin <> '' then
+      header := 'Origin: ' + aOrigin;
+    status := client.Post(aUri, PING, JSON_CONTENT_TYPE, HTTP_KEEPALIVE_MS, header);
+    CheckUtf8((status <> HTTP_FORBIDDEN) = aAllowed, '% %: %',
+      [aUri, aOrigin, status]);
+    CheckUtf8((PosEx('Access-Control-Allow-Origin: ' + aOrigin, client.Headers) > 0) =
+      (aAllowed and (aOrigin <> '')), '% cors %', [aUri, aOrigin]);
+  end;
+
+begin
+  CheckEqual(aTransport.Host, '127.0.0.1');
+  client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(aPort));
+  try
+    // default: no web page allowed
+    CheckEqual(aTransport.CorsOrigins, '');
+    Test('', true);
+    Test('http://evil.example', false);
+    Test('http://127.0.0.1:' + UInt32ToUtf8(aPort), false);
+    Test('null', false);
+    // several allowed origins
+    aTransport.CorsOrigins := 'https://one.example, http://localhost:6274';
+    Test('', true);
+    Test('https://one.example', true);
+    Test('http://localhost:6274', true);
+    Test('https://one.example.evil', false);
+    Test('https://one', false);
+    Test('http://one.example', false);
+  finally
+    client.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.OriginAndHost;
+var
+  server: TMcpServer;
+  http: TMcpHttpTransport;
+  sse: TMcpSseTransport;
+  client: THttpClientSocket;
+  port: integer;
+  ips: TRawUtf8DynArray;
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    port := StartHttpTransport(server, http);
+    try
+      CheckOrigins(http, port, '/mcp');
+      // the default binding should not be reachable from another computer
+      ips := GetIPAddresses(tiaIPv4);
+      if (ips <> nil) and
+         (ips[0] <> '127.0.0.1') then
+      begin
+        client := nil;
+        try
+          try
+            client := THttpClientSocket.Open(ips[0], UInt32ToUtf8(port), nlTcp, 1000);
+            Check(false, 'should not listen on ' + Utf8ToString(ips[0]));
+          except
+            on ENetSock do
+              Check(true);
+          end;
+        finally
+          client.Free;
+        end;
+      end;
+    finally
+      http.Free;
+    end;
+    port := StartSseTransport(server, sse);
+    try
+      CheckOrigins(sse, port, '/messages');
+      client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+      try
+        // no stream for a wrong origin
+        CheckEqual(client.Request('/sse', 'GET', HTTP_KEEPALIVE_MS,
+          'Accept: text/event-stream'#13#10'Origin: http://evil.example'),
+          HTTP_FORBIDDEN);
+      finally
+        client.Free;
+      end;
+    finally
+      sse.Free;
+    end;
+  finally
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpTransports.CheckBodyLimit(aTransport: TMcpTransportBase;
+  aPort: integer; const aUri: RawUtf8);
+
+  function Post(aSize: integer; aChunked: boolean): RawUtf8;
+  var
+    sock: TCrtSocket;
+    head, body: RawUtf8;
+  begin
+    body := '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"' +
+      RawUtf8OfChar('x', aSize) + '"}}';
+    if aChunked then
+    begin
+      head := 'Transfer-Encoding: chunked';
+      body := StringToUtf8(IntToHex(length(body), 1)) + #13#10 + body +
+        #13#10'0'#13#10#13#10;
+    end
+    else
+      head := 'Content-Length: ' + UInt32ToUtf8(length(body));
+    head := FormatUtf8('POST % HTTP/1.1'#13#10'Host: localhost'#13#10 +
+      'Content-Type: application/json'#13#10'%'#13#10#13#10, [aUri, head]);
+    sock := TCrtSocket.Open('127.0.0.1', UInt32ToUtf8(aPort), nlTcp, 5000);
+    try
+      sock.CreateSockIn;
+      sock.TrySndLow(pointer(head), length(head));
+      sock.TrySndLow(pointer(body), length(body));
+      sock.SockRecvLn(result);
+    finally
+      sock.Free;
+    end;
+    CheckUtf8(IdemPChar(pointer(result), 'HTTP/1.'), 'answer [%]', [result]);
+  end;
+
+begin
+  CheckEqual(aTransport.MaximumAllowedContentLength, 16 shl 20, 'default');
+  Check(PosEx(' 413', Post(4096, false)) = 0, 'below the default');
+  aTransport.Stop;
+  aTransport.MaximumAllowedContentLength := 1024;
+  aTransport.Start;
+  Check(PosEx(' 413', Post(100, false)) = 0, 'small');
+  Check(PosEx(' 413', Post(100, true)) = 0, 'small chunked');
+  Check(PosEx(' 413', Post(4096, false)) > 0, 'too big');
+  Check(PosEx(' 413', Post(4096, true)) > 0, 'too big chunked');
+end;
+
+procedure TTestMcpTransports.BodyLimit;
+var
+  server: TMcpServer;
+  http: TMcpHttpTransport;
+  sse: TMcpSseTransport;
+  streamable: TMcpStreamableHttpTransport;
+  port: integer;
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    port := StartHttpTransport(server, http);
+    try
+      CheckBodyLimit(http, port, '/mcp');
+    finally
+      http.Free;
+    end;
+    port := StartSseTransport(server, sse);
+    try
+      CheckBodyLimit(sse, port, '/messages');
+    finally
+      sse.Free;
+    end;
+    streamable := TMcpStreamableHttpTransport.Create(server);
+    try
+      streamable.Port := port + 50;
+      streamable.Start;
+      CheckBodyLimit(streamable, streamable.Port, '/mcp');
+    finally
+      streamable.Free;
+    end;
+  finally
     server.Free;
   end;
 end;
@@ -683,6 +881,7 @@ begin
   try
     server.Start;
     port := StartSseTransport(server, transport);
+    transport.CorsOrigins := '*';
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
     status := client.Request('/sse', 'OPTIONS', HTTP_KEEPALIVE_MS, JSON_CONTENT_TYPE_HEADER);
     CheckEqual(status, HTTP_NOCONTENT);
@@ -802,6 +1001,7 @@ var
   transport: TMcpSseTransport;
   port: integer;
   tool: IMcpTool;
+  client: THttpClientSocket;
   clientGet: THttpClientSocket;
   status: integer;
   content, sessionId, url: RawUtf8;
@@ -846,6 +1046,14 @@ begin
     th2.WaitFor;
     CheckEqual(th1.Status, HTTP_ACCEPTED);
     CheckEqual(th2.Status, HTTP_ACCEPTED);
+    // the version header is checked if there is one
+    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    try
+      CheckEqual(client.Post(url, request, JSON_CONTENT_TYPE, 0,
+        'MCP-Protocol-Version: 1.0'), HTTP_BADREQUEST);
+    finally
+      client.Free;
+    end;
   finally
     th2.Free;
     th1.Free;
@@ -1098,6 +1306,7 @@ begin
   try
     server.Start;
     port := StartStreamableTransport(server, transport);
+    transport.CorsOrigins := 'https://allowed.example.com';
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
 
     // Send initialize request
@@ -1106,7 +1315,8 @@ begin
       '{"name":"test","version":"1.0"}}}';
     status := client.Post(transport.Endpoint, request, JSON_CONTENT_TYPE,
       HTTP_KEEPALIVE_MS,
-      'Accept: text/event-stream, application/json');
+      'Accept: text/event-stream, application/json'#13#10 +
+      'Origin: https://allowed.example.com');
     CheckEqual(status, HTTP_SUCCESS, 'initialize status');
 
     // Verify Mcp-Session-Id header in response
@@ -1152,7 +1362,12 @@ begin
 
     // Verify protocol version is 2025-03-26
     Check(resultDoc^.GetAsRawUtf8('protocolVersion', tmp));
-    CheckEqual(tmp, MCP_PROTOCOL_VERSION_20250326, 'protocol version');
+    CheckEqual(tmp, '2025-03-26', 'protocol version');
+    // the version header is checked if there is one
+    CheckEqual(client.Post('/mcp', '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+      JSON_CONTENT_TYPE, HTTP_KEEPALIVE_MS,
+      'MCP-Protocol-Version: 1.0'), HTTP_BADREQUEST);
+    Check(PosEx('Unsupported protocol version', client.Content) > 0);
   finally
     client.Free;
     if transport <> nil then
@@ -1459,6 +1674,13 @@ begin
     sessionId := TrimU(sessionId);
     Check(sessionId <> '', 'session id present');
 
+    // DELETE with an unknown protocol version is refused
+    client.Free;
+    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    CheckEqual(client.Request(transport.Endpoint, 'DELETE', 0,
+      'Mcp-Session-Id: ' + sessionId + #13#10'MCP-Protocol-Version: 1.0',
+      '', ''), HTTP_BADREQUEST);
+
     // DELETE the session using a fresh connection (keep-alive DELETE may timeout)
     client.Free;
     client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
@@ -1604,6 +1826,53 @@ begin
       'Accept: text/event-stream, application/json'#13#10 +
       'Origin: https://evil.example.com');
     CheckEqual(status, HTTP_FORBIDDEN, 'wrong origin should return 403');
+    status := client.Request(transport.Endpoint, 'GET', HTTP_KEEPALIVE_MS,
+      'Origin: https://evil.example.com');
+    CheckEqual(status, HTTP_FORBIDDEN, 'also with GET');
+    status := client.Post(transport.Endpoint, request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'Origin: https://allowed.example.com');
+    CheckEqual(status, HTTP_SUCCESS, 'allowed origin');
+    Check(PosEx('Access-Control-Allow-Origin: https://allowed.example.com',
+      client.Headers) > 0, 'allowed cors');
+  finally
+    client.Free;
+    if transport <> nil then
+      transport.Stop;
+    transport.Free;
+    server.Free;
+  end;
+end;
+
+procedure TTestMcpStreamableTransport.InvalidBody;
+const
+  INIT = '{"jsonrpc":"2.0","id":%,"method":"initialize","params":{}}';
+var
+  server: TMcpServer;
+  transport: TMcpStreamableHttpTransport;
+  client: THttpClientSocket;
+  port: integer;
+
+  procedure Test(const aBody: RawUtf8; aStatus: integer; const aContains: RawUtf8);
+  begin
+    CheckEqual(client.Post('/mcp', aBody, JSON_CONTENT_TYPE, HTTP_KEEPALIVE_MS,
+      'Accept: text/event-stream, application/json'), aStatus, aBody);
+    CheckUtf8(PosEx(aContains, client.Content) > 0, '% %', [aBody, client.Content]);
+  end;
+
+begin
+  server := TMcpServer.Create('StreamableTestServer', '1.0');
+  transport := nil;
+  client := nil;
+  try
+    server.Start;
+    port := StartStreamableTransport(server, transport);
+    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    Test(FormatUtf8(INIT, ['1']) + 'x', HTTP_BADREQUEST, '"code":-32700');
+    Test('{', HTTP_BADREQUEST, '"code":-32700');
+    Test('[]', HTTP_BADREQUEST, '"code":-32600');
+    Test('42', HTTP_BADREQUEST, '"code":-32600');
+    Test(FormatUtf8(INIT, ['""']), HTTP_SUCCESS, '"id":"","result"');
+    Test(FormatUtf8(INIT, ['null']), HTTP_SUCCESS, '"code":-32600');
   finally
     client.Free;
     if transport <> nil then
