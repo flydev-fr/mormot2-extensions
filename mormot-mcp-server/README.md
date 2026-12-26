@@ -1,5 +1,5 @@
 # mormot.ext.mcp
-Pure mORMot v2 implementation of the Model Context Protocol (MCP) with JSON‑RPC 2.0, HTTP/SSE and stdio transports.
+Pure mORMot v2 implementation of the Model Context Protocol (MCP) with JSON‑RPC 2.0, HTTP, HTTP/SSE, Streamable HTTP and stdio transports.
 
 ## Quick start
 - Build the demos and tests with Delphi or FPC.
@@ -15,19 +15,35 @@ Pure mORMot v2 implementation of the Model Context Protocol (MCP) with JSON‑RP
   HTTP MCP server.
 - `demo.mcp.sse [port]`  
   HTTP/SSE MCP server.
+- `demo.mcp.streamable`  
+  Streamable HTTP MCP server.
 - `demo.mcp.stdio`  
   Line‑delimited JSON‑RPC over stdin/stdout (for CLI/agent/RPC integration).
 
 ## MCP Inspector
 You can explore your MCP server using the official MCP Inspector. Just run `pnpx @modelcontextprotocol/inspector` (`NodeJS` is required)
 
+It calls the server from its own proxy, which sends no `Origin`. A web page which calls the server directly has to be listed in `CorsOrigins`.
+
+## Security
+- The HTTP transports only listen on `127.0.0.1`. Set `Host := '0.0.0.0'` to accept other computers.
+- No web page can call the server by default: a request with an `Origin` header gets a 403, as MCP asks for against DNS rebinding. Allow your own pages with `CorsOrigins := 'https://app.example.com,http://localhost:6274'`, or all of them with `'*'`.
+- Clients which are not a browser send no `Origin`, and are accepted.
+- There is no authentication yet: put a reverse proxy in front of a server which is not local.
+
+## Tools
+- All fields of the parameters record are required. Call `MarkOptional(['limit'])` on the tool for the others.
+- Missing or wrong arguments, and exceptions raised by a tool, are returned as a result with `isError: true`, so that the model can correct its call. The tool is not executed with arguments it could not read.
+- `TDateTime` and `TDate` are ISO 8601 text.
+- Negative `ShortInt` and `SmallInt` values are refused, because mORMot reads them as 0: use `integer`.
+
 ## Notes
 - `public_ip` uses `https://api.ipify.org?format=json`.
-- The stdio transport accepts UTF‑8 and UTF‑16LE input.
+- The stdio transport reads and writes UTF‑8, one message per line. Nothing else should be written to stdout: use `ErrOutput` for your own messages.
 
-## Tested compilers (2026-02-02)
-- Delphi 12.3 Athens (Win32)
-- Free Pascal 3.3.1 (Linux x64/Win64)
+## Tested compilers (2026-12-26)
+- Delphi 13 (Win32/Win64)
+- Free Pascal 3.2.3 (Win64) and 3.2.4 (Linux x64)
 
 ## TODO:
 [ ] Add `TRestServerMCP`  
@@ -35,7 +51,7 @@ You can explore your MCP server using the official MCP Inspector. Just run `pnpx
   [ ] mORMot Native Auth  
   [ ] JWT  
   [ ] OAUTH2  
-[ ] Implement Streamable HTTP (protocol version 2026-03-26)  
+[ ] Protocol version 2026-07-28  
 
 ## Preview
 <video src="https://github.com/user-attachments/assets/0c9fae49-b9c4-441e-a4ab-76e61e045404" controls muted></video>
