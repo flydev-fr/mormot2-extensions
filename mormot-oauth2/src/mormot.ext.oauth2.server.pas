@@ -105,6 +105,11 @@ type
     CreatedAt: TUnixTime;
     /// when the client last obtained a code or a token, 0 if never
     UsedAt: TUnixTime;
+    /// when its Client ID Metadata Document was last fetched, 0 for a client
+    // registered by AddClient() or by RFC 7591
+    DocumentFetchedAt: TUnixTime;
+    /// until when its Client ID Metadata Document needs no new fetch
+    DocumentExpiresAt: TUnixTime;
   end;
   /// a dynamic array of clients
   TOAuth2ClientInfoDynArray = array of TOAuth2ClientInfo;
@@ -114,8 +119,16 @@ type
   TOAuth2PendingAuthorization = record
     /// the opaque random handle of this request, for the application
     Id: RawUtf8;
+    /// the issuer of the TOAuth2Server which received the request, the only
+    // one to answer it when several servers share a store
+    Issuer: RawUtf8;
     /// the client which asked
+    // - the https URL of a Client ID Metadata Document, if ClientIsDocument:
+    // show its OAuth2RedirectHost(ClientId) on the consent page, since it is
+    // the only verified identity of this client
     ClientId: RawUtf8;
+    /// true if ClientId is the URL of a Client ID Metadata Document
+    ClientIsDocument: boolean;
     /// the client name, for the consent page
     // - chosen by the client itself (RFC 7591): HTML-escape it, and show the
     // OAuth2RedirectHost(RedirectUri) next to it, since another client may
@@ -141,6 +154,8 @@ type
   TOAuth2Code = record
     /// OAuth2TokenHash() of the code
     Hash: RawUtf8;
+    /// the issuer of the TOAuth2Server which issued the code
+    Issuer: RawUtf8;
     /// the client the code was issued to
     ClientId: RawUtf8;
     /// the redirect URI of the authorization request
@@ -167,6 +182,9 @@ type
   TOAuth2Grant = record
     /// the opaque random identifier, in the OAUTH2_GRANT_CLAIM of the tokens
     Id: RawUtf8;
+    /// the issuer of the TOAuth2Server which created the grant, the only one
+    // to refresh its tokens when several servers share a store
+    Issuer: RawUtf8;
     /// the client which obtained the grant
     ClientId: RawUtf8;
     /// the user, or the client_id for client_credentials
@@ -208,9 +226,14 @@ type
   // - its GUID changes with its methods: a store compiled against another
   // version is never mistaken for this one
   IOAuth2Store = interface
-    ['{2454D35F-9275-4C8E-8794-6CD58651DF5F}']
+    ['{8C1B6E0D-52A7-4F39-9D64-3E7A0F2B91C8}']
     /// add a new client - false if its ClientId already exists
     function AddClient(const Client: TOAuth2ClientInfo): boolean;
+    /// add the client of a Client ID Metadata Document, or replace its content
+    // - a stored client keeps its CreatedAt and UsedAt
+    // - false, changing nothing, if ClientId is the one of a client without
+    // document, i.e. with DocumentFetchedAt = 0: it is never overwritten
+    function SaveDocument(const Client: TOAuth2ClientInfo): boolean;
     /// retrieve a client from its ClientId
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
@@ -224,6 +247,9 @@ type
     /// the Id of the grants of a client which are not revoked, expired or not
     // - as used by TOAuth2Server.DeleteClient()
     function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
+    /// the grants of a user which are not revoked, expired or not
+    // - as used by TOAuth2Server.SubjectGrants()
+    function SubjectGrants(const Subject: RawUtf8): TOAuth2GrantDynArray;
     /// set the UsedAt time of a client
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     /// add a new pending authorization
@@ -298,10 +324,12 @@ type
     destructor Destroy; override;
     /// IOAuth2Store methods
     function AddClient(const Client: TOAuth2ClientInfo): boolean;
+    function SaveDocument(const Client: TOAuth2ClientInfo): boolean;
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
     function DeleteClient(const ClientId: RawUtf8): boolean;
     function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
+    function SubjectGrants(const Subject: RawUtf8): TOAuth2GrantDynArray;
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     function AddPending(const Pending: TOAuth2PendingAuthorization): boolean;
     function GetPending(const Id: RawUtf8;
@@ -567,6 +595,43 @@ type
     // - nil (default) disables the endpoint, which is then absent from the
     // metadata and answers 404
     IntrospectionClients: TRawUtf8DynArray;
+    /// how long the stored copy of a Client ID Metadata Document is still used
+    // for new authorizations while its URL can't be fetched, since its last
+    // fetch - default 604800 (7 days)
+    // - the existing grants of the client don't depend on it
+    ClientDocumentStaleSeconds: integer;
+  end;
+
+  /// the outcome of IOAuth2ClientResolver.Resolve
+  // - ocdValid: the document was fetched and is valid
+  // - ocdUnavailable: it can't be fetched now (network, HTTP status, limits):
+  // the stored copy, if any, is still used for a while
+  // - ocdInvalid: it was fetched, but does not describe a supported client
+  // - ocdMismatch: it is the document of another client_id: the grants of this
+  // client, if any, are revoked
+  TOAuth2ClientDocumentResult = (
+    ocdValid,
+    ocdUnavailable,
+    ocdInvalid,
+    ocdMismatch);
+
+  /// resolves a client_id which is the https URL of its own metadata
+  // - i.e. OAuth Client ID Metadata Documents, as used by MCP clients
+  // - implemented by TOAuth2ClientDocuments of mormot.ext.oauth2.clients
+  IOAuth2ClientResolver = interface
+    ['{B7E0F5C3-2D18-4A6E-8F41-6C95D3A07E12}']
+    /// fetch and validate the document at the ClientId URL
+    // - only called by the authorization endpoint, when there is no fresh copy
+    // in the store: the token, revocation and introspection endpoints never
+    // fetch anything
+    // - the caller is not authenticated: RemoteIP is there to limit the fetches
+    // - on ocdValid, fills Client.Name, RedirectUris and GrantTypes: the other
+    // fields are set by the server - and CacheSeconds, how long this copy is
+    // used without a new fetch
+    // - Reason is for the logs: it may tell about the network of the server
+    function Resolve(const ClientId, RemoteIP: RawUtf8;
+      out Client: TOAuth2ClientInfo; out CacheSeconds: integer;
+      out Reason: RawUtf8): TOAuth2ClientDocumentResult;
   end;
 
   TOAuth2Server = class;
@@ -602,6 +667,9 @@ type
   // is the glue for any mORMot 2 HTTP server
   // - thread-safe: its settings are read-only once created, the store is
   // thread-safe and TJwtAbstract.Compute/Verify are thread-safe
+  // - several servers with their own Issuer may share a store: they share its
+  // clients, but each one only accepts the pending authorizations, codes and
+  // refresh tokens it created itself
   TOAuth2Server = class
   protected
     fSettings: TOAuth2ServerSettings;
@@ -612,6 +680,7 @@ type
     fOnAuthorize: TOnOAuth2Authorize;
     fOnGrantRevoked: TOnOAuth2GrantRevoked;
     fOnIntrospectAudience: TOnOAuth2IntrospectAudience;
+    fClientResolver: IOAuth2ClientResolver;
     fLog: TSynLogClass;
     fIssuer: RawUtf8;
     fAuthorizePath, fTokenPath, fRevokePath, fRegisterPath,
@@ -623,6 +692,10 @@ type
     function GetNow: TUnixTime;
     function GetSettings: TOAuth2ServerSettings;
     procedure ComputeMetadata;
+    procedure SetClientResolver(const Value: IOAuth2ClientResolver);
+    function ResolveClient(const ClientId, RemoteIP: RawUtf8;
+      out Client: TOAuth2ClientInfo; out Error: TOAuth2Error;
+      out Description: RawUtf8): boolean;
     function ResponseUrl(const RedirectUri, State: RawUtf8;
       const Params: array of RawUtf8): RawUtf8;
     function ErrorUrl(const RedirectUri, State: RawUtf8;
@@ -738,7 +811,8 @@ type
     // - aScope must be a subset of the requested scopes, and not void if some
     // scopes were requested
     // - returns '' if aId is unknown, expired or already answered, if
-    // aSubject is void or if aScope is invalid (then aId stays pending)
+    // aSubject is void or longer than 512 bytes, or if aScope is invalid (then
+    // aId stays pending)
     function ApproveAuthorization(const aId, aSubject,
       aScope: RawUtf8): RawUtf8;
     /// the user refused, or could not log in: returns the URL to redirect the
@@ -752,6 +826,14 @@ type
     /// revoke a grant and therefore all its tokens, e.g. when a user
     // disconnects an application - false if unknown or already revoked
     function RevokeGrant(const aGrantId: RawUtf8): boolean;
+    /// the live grants of a user, e.g. for a page of its connected applications
+    // - i.e. neither revoked nor expired, of all the servers sharing the store:
+    // see TOAuth2Grant.Issuer - Store.GetClient() gives the name of each client
+    function SubjectGrants(const aSubject: RawUtf8): TOAuth2GrantDynArray;
+    /// revoke a grant of a user, e.g. from a page of its connected applications
+    // - false, revoking nothing, if the grant is not one of aSubject: aGrantId
+    // may safely come from the browser
+    function RevokeSubjectGrant(const aSubject, aGrantId: RawUtf8): boolean;
     /// delete the expired entries of the store
     // - also called by Process() at most once a minute
     procedure Purge;
@@ -811,6 +893,15 @@ type
     // resources (RFC 7662 4)
     property OnIntrospectAudience: TOnOAuth2IntrospectAudience
       read fOnIntrospectAudience write fOnIntrospectAudience;
+    /// accept a client_id which is the https URL of its own metadata, e.g. with
+    // a TOAuth2ClientDocuments of mormot.ext.oauth2.clients
+    // - nil (default) refuses such clients, unless registered by AddClient()
+    // - published as "client_id_metadata_document_supported" in the metadata:
+    // to be set before the first request
+    // - if Settings.RedirectAllowlist is not nil, the redirect URIs of these
+    // clients must be in it, as for a dynamic registration
+    property ClientResolver: IOAuth2ClientResolver
+      read fClientResolver write SetClientResolver;
     /// the log class - TSynLog by default
     property Log: TSynLogClass
       read fLog write fLog;
@@ -838,7 +929,8 @@ const
   OAUTH2_NO_STORE = 'Cache-Control: no-store'#13#10'Pragma: no-cache';
   OAUTH2_JSON = 'application/json; charset=utf-8';
   OAUTH2_STATE_MAX = 1024;
-  OAUTH2_CLIENT_ID_MAX = 256;
+  OAUTH2_CLIENT_ID_MAX = 512; // also the longest URL of a client document
+  OAUTH2_SUBJECT_MAX = 512;
   OAUTH2_REGISTER_MAX = 16384;
   OAUTH2_REDIRECT_URIS_MAX = 10;
   OAUTH2_CLIENT_NAME_MAX = 100;
@@ -957,17 +1049,6 @@ begin
     Value := '';
 end;
 
-function HasControlChar(const Text: RawUtf8): boolean;
-var
-  i: PtrInt;
-begin
-  result := true;
-  for i := 1 to length(Text) do
-    if Text[i] < ' ' then
-      exit;
-  result := false;
-end;
-
 // split an absolute URL into its origin and its path without trailing '/'
 function SplitUrl(const Url: RawUtf8; out Origin, Path: RawUtf8): boolean;
 var
@@ -979,7 +1060,7 @@ begin
   if (p = 0) or
      (PosExChar('?', Url) > 0) or
      (PosExChar('#', Url) > 0) or
-     HasControlChar(Url) or
+     OAuth2HasControlChar(Url) or
      (PosExChar(' ', Url) > 0) then
     exit;
   p := PosEx('/', Url, p + 3);
@@ -1056,45 +1137,6 @@ begin
   TDocVariantData(result).InitArrayFrom(Scopes, JSON_FAST);
 end;
 
-// "Name": "text", or absent / null (Value = '')
-function JsonText(const Doc: TDocVariantData; const Name: RawUtf8;
-  out Value: RawUtf8): boolean;
-var
-  i: integer;
-begin
-  i := Doc.GetValueIndex(Name);
-  result := (i < 0) or
-            VarIsEmptyOrNull(Doc.Values[i]);
-  if not result and
-     VarIsString(Doc.Values[i]) then
-  begin
-    VariantToUtf8(Doc.Values[i], Value);
-    result := true;
-  end;
-end;
-
-// "Name": ["text", ...], or absent (Present = false)
-function JsonTexts(const Doc: TDocVariantData; const Name: RawUtf8;
-  out Values: TRawUtf8DynArray; out Present: boolean): boolean;
-var
-  i, j: integer;
-  arr: PDocVariantData;
-begin
-  i := Doc.GetValueIndex(Name);
-  Present := i >= 0;
-  result := not Present;
-  if result or
-     not _SafeArray(Doc.Values[i], arr) then
-    exit;
-  SetLength(Values, arr^.Count);
-  for j := 0 to arr^.Count - 1 do
-    if VarIsString(arr^.Values[j]) then
-      VariantToUtf8(arr^.Values[j], Values[j])
-    else
-      exit;
-  result := true;
-end;
-
 type
   // TJwtAbstract.Compute/Verify only know their own "typ":"JWT" header: its
   // protected methods sign and verify the RFC 9068 one, without changing it
@@ -1145,9 +1187,9 @@ begin
     for j := i + 1 to head.Count - 1 do
       if head.Names[i] = head.Names[j] then
         exit;
-  if not JsonText(head, 'alg', alg) or
+  if not OAuth2JsonText(head, 'alg', alg) or
      (alg <> Jwt.Algorithm) or
-     not JsonText(head, 'typ', typ) or
+     not OAuth2JsonText(head, 'typ', typ) or
      not (IdemPropNameU(typ, OAUTH2_JWT_TYP) or
           IdemPropNameU(typ, 'application/' + OAUTH2_JWT_TYP)) or
      (head.GetValueIndex('crit') >= 0) then
@@ -1408,6 +1450,38 @@ begin
   end;
 end;
 
+function TOAuth2MemoryStore.SaveDocument(
+  const Client: TOAuth2ClientInfo): boolean;
+var
+  i: PtrInt;
+  added: boolean;
+  created, used: TUnixTime;
+begin
+  result := false;
+  if (Client.ClientId = '') or
+     (Client.DocumentFetchedAt = 0) then
+    exit;
+  fSafe.Lock;
+  try
+    i := fClients.FindHashedForAdding(Client.ClientId, added);
+    if added then
+      fClient[i] := Client
+    else
+    begin
+      if fClient[i].DocumentFetchedAt = 0 then
+        exit;
+      created := fClient[i].CreatedAt;
+      used := fClient[i].UsedAt;
+      fClient[i] := Client;
+      fClient[i].CreatedAt := created;
+      fClient[i].UsedAt := used;
+    end;
+    result := true;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
 function TOAuth2MemoryStore.GetClient(const ClientId: RawUtf8;
   out Client: TOAuth2ClientInfo): boolean;
 var
@@ -1475,6 +1549,32 @@ begin
   finally
     fSafe.UnLock;
   end;
+end;
+
+function TOAuth2MemoryStore.SubjectGrants(
+  const Subject: RawUtf8): TOAuth2GrantDynArray;
+var
+  i, n: PtrInt;
+begin
+  result := nil;
+  if Subject = '' then
+    exit;
+  n := 0;
+  fSafe.Lock;
+  try
+    for i := 0 to fGrantCount - 1 do
+      if (fGrant[i].Subject = Subject) and
+         not fGrant[i].Revoked then
+      begin
+        if n = length(result) then
+          SetLength(result, NextGrow(n));
+        result[n] := fGrant[i];
+        inc(n);
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+  SetLength(result, n);
 end;
 
 procedure TOAuth2MemoryStore.TouchClient(const ClientId: RawUtf8;
@@ -1817,6 +1917,7 @@ begin
   result.DynamicClientIdleSeconds := 30 * SecsPerDay;
   result.ClientCredentials := false;
   result.IntrospectionClients := nil;
+  result.ClientDocumentStaleSeconds := 7 * SecsPerDay;
 end;
 
 // a deep copy: dynamic arrays are shared by reference on assignment
@@ -1910,7 +2011,7 @@ begin
   for i := 0 to high(fSettings.IntrospectionClients) do
     if (fSettings.IntrospectionClients[i] = '') or
        (length(fSettings.IntrospectionClients[i]) > OAUTH2_CLIENT_ID_MAX) or
-       HasControlChar(fSettings.IntrospectionClients[i]) then
+       OAuth2HasControlChar(fSettings.IntrospectionClients[i]) then
       Invalid('invalid IntrospectionClients entry');
   if fSettings.AccessTokenSeconds <= 0 then
     fSettings.AccessTokenSeconds := 3600;
@@ -1924,6 +2025,8 @@ begin
     fSettings.RefreshReuseGraceSeconds := 0;
   if fSettings.DynamicClientIdleSeconds < 0 then
     fSettings.DynamicClientIdleSeconds := 0;
+  if fSettings.ClientDocumentStaleSeconds < 0 then
+    fSettings.ClientDocumentStaleSeconds := 0;
   fStore := aStore;
   if fStore = nil then
     fStore := TOAuth2MemoryStore.Create;
@@ -1993,7 +2096,15 @@ begin
   if fSettings.ScopesSupported <> nil then
     doc.AddValue('scopes_supported', ScopesJson(fSettings.ScopesSupported));
   doc.AddValue('authorization_response_iss_parameter_supported', true);
+  if fClientResolver <> nil then
+    doc.AddValue('client_id_metadata_document_supported', true);
   fMetadata := doc.ToJson;
+end;
+
+procedure TOAuth2Server.SetClientResolver(const Value: IOAuth2ClientResolver);
+begin
+  fClientResolver := Value;
+  ComputeMetadata;
 end;
 
 procedure TOAuth2Server.AddClient(const aClientId, aSecret: RawUtf8;
@@ -2012,7 +2123,7 @@ var
 begin
   if (aClientId = '') or
      (length(aClientId) > OAUTH2_CLIENT_ID_MAX) or
-     HasControlChar(aClientId) then
+     OAuth2HasControlChar(aClientId) then
     Invalid('invalid client_id');
   if (aAuthMethod = oamNone) <> (aSecret = '') then
     Invalid('a secret is required by a confidential client only');
@@ -2045,6 +2156,8 @@ begin
   c.IsDynamic := false;
   c.CreatedAt := GetNow;
   c.UsedAt := 0;
+  c.DocumentFetchedAt := 0;
+  c.DocumentExpiresAt := 0;
   if not fStore.AddClient(c) then
     Invalid('duplicated client_id');
 end;
@@ -2176,8 +2289,11 @@ begin
   for i := 0 to high(Client.RedirectUris) do
     if OAuth2RedirectSame(Client.RedirectUris[i], Uri) then
     begin
-      // a dynamic client follows the current allowlist
+      // a dynamic client follows the current allowlist - which is optional for
+      // a metadata document, published by the owner of its host
       result := not Client.IsDynamic or
+                ((Client.DocumentFetchedAt <> 0) and
+                 (fSettings.RedirectAllowlist = nil)) or
                 OAuth2RedirectAllowed(fSettings.RedirectAllowlist, Uri);
       exit;
     end;
@@ -2220,6 +2336,104 @@ begin
                OAuth2ScopeSubset(Scopes, Client.Scopes));
 end;
 
+function TOAuth2Server.ResolveClient(const ClientId, RemoteIP: RawUtf8;
+  out Client: TOAuth2ClientInfo; out Error: TOAuth2Error;
+  out Description: RawUtf8): boolean;
+var
+  doc, latest: TOAuth2ClientInfo;
+  stored: boolean;
+  seconds: integer;
+  now: TUnixTime;
+  reason: RawUtf8;
+  outcome: TOAuth2ClientDocumentResult;
+begin
+  Error := oeInvalidRequest;
+  Description := 'unknown or invalid client_id';
+  stored := fStore.GetClient(ClientId, Client);
+  result := stored and
+            (Client.DocumentFetchedAt = 0);
+  if result or // a registered client, even if its client_id is an URL
+     (fClientResolver = nil) or
+     (copy(ClientId, 1, 8) <> 'https://') then
+    exit;
+  now := GetNow;
+  result := stored and
+            (now < Client.DocumentExpiresAt);
+  if result then
+    exit;
+  // the reason is only logged: it would tell the caller about our network
+  outcome := fClientResolver.Resolve(ClientId, RemoteIP, doc, seconds, reason);
+  // another request may have changed this client meanwhile
+  if fStore.GetClient(ClientId, latest) then
+  begin
+    stored := true;
+    Client := latest; // e.g. found invalid: no stale copy any more
+    if (latest.DocumentFetchedAt = 0) or
+       (latest.DocumentFetchedAt > now) then
+    begin
+      // registered, or fetched later: never replaced by our older answer
+      result := (latest.DocumentFetchedAt = 0) or
+                (now < latest.DocumentExpiresAt);
+      exit;
+    end;
+  end
+  else if stored then
+  begin
+    // deleted: never restored by our answer, maybe older than this deletion
+    Error := oeTemporarilyUnavailable;
+    Description := 'the client metadata document is unavailable';
+    exit;
+  end;
+  case outcome of
+    ocdValid:
+      begin
+        doc.ClientId := ClientId;
+        doc.SecretHash := '';
+        doc.AuthMethod := oamNone; // no secret may be published
+        doc.GrantTypes := doc.GrantTypes *
+          [ogtAuthorizationCode, ogtRefreshToken];
+        doc.Scopes := nil;
+        doc.IsDynamic := true; // so purged once idle
+        doc.CreatedAt := now;
+        doc.UsedAt := 0;
+        doc.DocumentFetchedAt := now;
+        doc.DocumentExpiresAt := now + seconds;
+        result := fStore.SaveDocument(doc) and
+                  fStore.GetClient(ClientId, Client);
+        fLog.Add.Log(sllInfo, 'OAuth2: metadata document of client % fetched ' +
+          'for % seconds', [ClientId, seconds], self);
+      end;
+    ocdUnavailable:
+      begin
+        result := stored and
+          (now - Client.DocumentFetchedAt <= fSettings.ClientDocumentStaleSeconds);
+        fLog.Add.Log(sllWarning, 'OAuth2: metadata document of client % ' +
+          'unavailable (%) - stored copy used: %',
+          [ClientId, reason, BOOL_STR[result]], self);
+        Error := oeTemporarilyUnavailable;
+        Description := 'the client metadata document is unavailable';
+      end;
+  else
+    begin
+      // ocdInvalid, ocdMismatch: no new authorization, even from the old copy
+      fLog.Add.Log(sllWarning, 'OAuth2: metadata document of client % ' +
+        'refused: %', [ClientId, reason], self);
+      Description := 'invalid client metadata document';
+      if not stored then
+        exit;
+      if outcome = ocdMismatch then
+        DeleteClient(ClientId) // its URL now belongs to someone else
+      else
+      begin
+        // too old for a later ocdUnavailable - the existing grants stay
+        Client.DocumentFetchedAt := 1;
+        Client.DocumentExpiresAt := 1;
+        fStore.SaveDocument(Client);
+      end;
+    end;
+  end;
+end;
+
 procedure TOAuth2Server.AuthorizeEndpoint(const aRequest: TOAuth2ServerRequest;
   out aResponse: TOAuth2ServerResponse);
 var
@@ -2251,10 +2465,14 @@ begin
   // URI are validated
   if ([opClientId, opRedirectUri] * dup <> []) or
      (p[opClientId] = '') or
-     (length(p[opClientId]) > OAUTH2_CLIENT_ID_MAX) or
-     not fStore.GetClient(p[opClientId], client) then
+     (length(p[opClientId]) > OAUTH2_CLIENT_ID_MAX) then
   begin
     ErrorResponse(aResponse, oeInvalidRequest, 'unknown or invalid client_id');
+    exit;
+  end;
+  if not ResolveClient(p[opClientId], aRequest.RemoteIP, client, err, desc) then
+  begin
+    ErrorResponse(aResponse, err, desc);
     exit;
   end;
   if not RedirectRegistered(client, p[opRedirectUri]) then
@@ -2273,7 +2491,7 @@ begin
     err := oeInvalidRequest;
     desc := 'state is too long';
   end
-  else if HasControlChar(state) then
+  else if OAuth2HasControlChar(state) then
   begin
     // RFC 6749 A.5: not a state - and a store may not keep it as it is
     state := '';
@@ -2327,7 +2545,9 @@ begin
   end;
   // a pending authorization, for the application to log in and consent
   pending.Id := OAuth2RandomToken;
+  pending.Issuer := fIssuer;
   pending.ClientId := client.ClientId;
+  pending.ClientIsDocument := client.DocumentFetchedAt <> 0;
   pending.ClientName := client.Name;
   pending.RedirectUri := p[opRedirectUri];
   pending.State := state;
@@ -2350,6 +2570,7 @@ function TOAuth2Server.GetPendingAuthorization(const aId: RawUtf8;
 begin
   result := (aId <> '') and
             fStore.GetPending(aId, aPending) and
+            (aPending.Issuer = fIssuer) and
             (GetNow < aPending.ExpiresAt);
 end;
 
@@ -2364,7 +2585,8 @@ var
 begin
   result := '';
   if (aSubject = '') or
-     HasControlChar(aSubject) or
+     (length(aSubject) > OAUTH2_SUBJECT_MAX) or
+     OAuth2HasControlChar(aSubject) or
      not GetPendingAuthorization(aId, p) or
      not OAuth2ScopeSplit(aScope, granted) or
      not OAuth2ScopeSubset(granted, p.Scopes) or
@@ -2378,6 +2600,7 @@ begin
     exit;
   code := OAuth2RandomToken;
   c.Hash := OAuth2TokenHash(code);
+  c.Issuer := fIssuer;
   c.ClientId := p.ClientId;
   c.RedirectUri := p.RedirectUri;
   c.CodeChallenge := p.CodeChallenge;
@@ -2399,7 +2622,7 @@ var
   desc: RawUtf8;
 begin
   result := '';
-  if (aId = '') or
+  if not GetPendingAuthorization(aId, p) or
      not fStore.TakePending(aId, p) or
      (GetNow >= p.ExpiresAt) then
     exit;
@@ -2466,6 +2689,7 @@ var
   current: TOAuth2ClientInfo;
 begin
   result.Id := OAuth2RandomToken(24);
+  result.Issuer := fIssuer;
   result.ClientId := Client.ClientId;
   result.Subject := Subject;
   result.Resource := Resource;
@@ -2548,6 +2772,7 @@ begin
   now := GetNow;
   hash := OAuth2TokenHash(Code);
   if not fStore.GetCode(hash, c) or
+     (c.Issuer <> fIssuer) or // of another server sharing the store
      (c.ClientId <> Client.ClientId) then
     exit;
   if c.GrantId <> '' then
@@ -2638,6 +2863,7 @@ begin
   hash := OAuth2TokenHash(Refresh);
   if not fStore.GetRefreshToken(hash, t) or
      not fStore.GetGrant(t.GrantId, g) or
+     (g.Issuer <> fIssuer) or // of another server sharing the store
      (g.ClientId <> Client.ClientId) or
      g.Revoked then
     exit;
@@ -2868,6 +3094,7 @@ begin
   if fStore.GetRefreshToken(OAuth2TokenHash(p[opToken]), t) then
   begin
     if fStore.GetGrant(t.GrantId, g) and
+       (g.Issuer = fIssuer) and
        (g.ClientId = client.ClientId) then
       RevokeGrant(g.Id);
   end
@@ -2914,6 +3141,7 @@ begin
      (t.UsedAt <> 0) or
      (Now >= t.ExpiresAt) or
      not fStore.GetGrant(t.GrantId, g) or
+     (g.Issuer <> fIssuer) or
      g.Revoked or
      (Now >= g.ExpiresAt) or
      not IntrospectAllowed(CallerId, g.Resource) then
@@ -3023,7 +3251,7 @@ begin
     exit;
   end;
   // redirect_uris: required, each one allowed on this server
-  if not JsonTexts(doc, 'redirect_uris', redirects, present) or
+  if not OAuth2JsonTexts(doc, 'redirect_uris', redirects, present) or
      (redirects = nil) or
      (length(redirects) > OAUTH2_REDIRECT_URIS_MAX) then
   begin
@@ -3039,7 +3267,7 @@ begin
     end;
   DeduplicateRawUtf8(redirects);
   // token_endpoint_auth_method: RFC 7591 2 default is client_secret_basic
-  if not JsonText(doc, 'token_endpoint_auth_method', method) then
+  if not OAuth2JsonText(doc, 'token_endpoint_auth_method', method) then
   begin
     Fail(oeInvalidClientMetadata, 'token_endpoint_auth_method is not a string');
     exit;
@@ -3061,7 +3289,7 @@ begin
     exit;
   end;
   // grant_types: authorization_code, with or without refresh_token
-  if not JsonTexts(doc, 'grant_types', grants, present) then
+  if not OAuth2JsonTexts(doc, 'grant_types', grants, present) then
   begin
     Fail(oeInvalidClientMetadata, 'grant_types is not an array of strings');
     exit;
@@ -3086,7 +3314,7 @@ begin
     Fail(oeInvalidClientMetadata, 'grant_types must include authorization_code');
     exit;
   end;
-  if not JsonTexts(doc, 'response_types', responses, present) or
+  if not OAuth2JsonTexts(doc, 'response_types', responses, present) or
      (present and
       ((length(responses) <> 1) or
        (responses[0] <> 'code'))) then
@@ -3094,15 +3322,15 @@ begin
     Fail(oeInvalidClientMetadata, 'response_types: only code is supported');
     exit;
   end;
-  if not JsonText(doc, 'client_name', name) or
-     not JsonText(doc, 'scope', scope) then
+  if not OAuth2JsonText(doc, 'client_name', name) or
+     not OAuth2JsonText(doc, 'scope', scope) then
   begin
     Fail(oeInvalidClientMetadata, 'client_name and scope are strings');
     exit;
   end;
   name := TrimU(name);
   if (length(name) > OAUTH2_CLIENT_NAME_MAX) or
-     HasControlChar(name) or
+     OAuth2HasControlChar(name) or
      not IsValidUtf8(name) then
   begin
     Fail(oeInvalidClientMetadata, 'invalid client_name');
@@ -3134,6 +3362,8 @@ begin
   c.IsDynamic := true;
   c.CreatedAt := GetNow;
   c.UsedAt := 0;
+  c.DocumentFetchedAt := 0;
+  c.DocumentExpiresAt := 0;
   if not fStore.AddClient(c) then
     raise EOAuth2Server.CreateUtf8('%: client not stored', [self]);
   fLog.Add.Log(sllInfo, 'OAuth2: client % registered (%) from %',
@@ -3179,6 +3409,38 @@ begin
   if result and
      Assigned(fOnGrantRevoked) then
     fOnGrantRevoked(aGrantId);
+end;
+
+function TOAuth2Server.SubjectGrants(
+  const aSubject: RawUtf8): TOAuth2GrantDynArray;
+var
+  i, n: PtrInt;
+  now: TUnixTime;
+begin
+  result := fStore.SubjectGrants(aSubject);
+  now := GetNow;
+  n := 0;
+  for i := 0 to high(result) do
+    if now < result[i].ExpiresAt then
+    begin
+      if n <> i then
+        result[n] := result[i];
+      inc(n);
+    end;
+  if n <> length(result) then
+    SetLength(result, n);
+end;
+
+function TOAuth2Server.RevokeSubjectGrant(const aSubject,
+  aGrantId: RawUtf8): boolean;
+var
+  g: TOAuth2Grant;
+begin
+  result := (aSubject <> '') and
+            (aGrantId <> '') and
+            fStore.GetGrant(aGrantId, g) and
+            (g.Subject = aSubject) and
+            RevokeGrant(aGrantId);
 end;
 
 procedure TOAuth2Server.Purge;

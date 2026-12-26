@@ -35,7 +35,7 @@ type
   // - texts use the case-sensitive BINARY collation: codes and refresh tokens
   // are found by their base64url hash, so 'a' and 'A' shall never match
   // - the "index 255" of the lookup keys sets their VARCHAR() size on
-  // external SQL databases, so that they can be indexed; ClientId is 256 wide,
+  // external SQL databases, so that they can be indexed; ClientId is 512 wide,
   // the longest client_id accepted by TOAuth2Server
   TOrmOAuth2 = class(TOrmCaseSensitive)
   protected
@@ -57,6 +57,8 @@ type
     fIsDynamic: boolean;
     fCreatedAt: TUnixTime;
     fUsedAt: TUnixTime;
+    fDocumentFetchedAt: TUnixTime;
+    fDocumentExpiresAt: TUnixTime;
   public
     /// create the IsDynamic index, for Purge()
     class procedure InitializeTable(const Server: IRestOrmServer;
@@ -67,7 +69,7 @@ type
     procedure ToRecord(out Value: TOAuth2ClientInfo);
   published
     /// the public "client_id"
-    property ClientId: RawUtf8 index 256
+    property ClientId: RawUtf8 index 512
       read fClientId write fClientId stored AS_UNIQUE;
     /// OAuth2TokenHash() of the client secret, '' for a public client
     property SecretHash: RawUtf8 index 255
@@ -96,6 +98,12 @@ type
     /// when the client last obtained a code or a token, 0 if never
     property UsedAt: TUnixTime
       read fUsedAt write fUsedAt;
+    /// when its Client ID Metadata Document was last fetched, 0 if none
+    property DocumentFetchedAt: TUnixTime
+      read fDocumentFetchedAt write fDocumentFetchedAt;
+    /// until when its Client ID Metadata Document needs no new fetch
+    property DocumentExpiresAt: TUnixTime
+      read fDocumentExpiresAt write fDocumentExpiresAt;
   end;
 
   /// abstract parent of the TOrm classes which expire
@@ -117,7 +125,9 @@ type
   TOrmOAuth2Pending = class(TOrmOAuth2Expiring)
   protected
     fIdent: RawUtf8;
+    fIssuer: RawUtf8;
     fClientId: RawUtf8;
+    fClientIsDocument: boolean;
     fClientName: RawUtf8;
     fRedirectUri: RawUtf8;
     fState: RawUtf8;
@@ -133,9 +143,15 @@ type
     /// the opaque random handle of this request, i.e. its Id
     property Ident: RawUtf8 index 255
       read fIdent write fIdent stored AS_UNIQUE;
+    /// the issuer of the server which received the request
+    property Issuer: RawUtf8
+      read fIssuer write fIssuer;
     /// the client which asked
-    property ClientId: RawUtf8 index 256
+    property ClientId: RawUtf8 index 512
       read fClientId write fClientId;
+    /// true if ClientId is the URL of a Client ID Metadata Document
+    property ClientIsDocument: boolean
+      read fClientIsDocument write fClientIsDocument;
     /// the client name, for the consent page
     property ClientName: RawUtf8
       read fClientName write fClientName;
@@ -160,6 +176,7 @@ type
   TOrmOAuth2Code = class(TOrmOAuth2Expiring)
   protected
     fHash: RawUtf8;
+    fIssuer: RawUtf8;
     fClientId: RawUtf8;
     fRedirectUri: RawUtf8;
     fCodeChallenge: RawUtf8;
@@ -179,8 +196,11 @@ type
     /// OAuth2TokenHash() of the code
     property Hash: RawUtf8 index 255
       read fHash write fHash stored AS_UNIQUE;
+    /// the issuer of the server which issued the code
+    property Issuer: RawUtf8
+      read fIssuer write fIssuer;
     /// the client the code was issued to
-    property ClientId: RawUtf8 index 256
+    property ClientId: RawUtf8 index 512
       read fClientId write fClientId;
     /// the redirect URI of the authorization request
     property RedirectUri: RawUtf8
@@ -206,6 +226,7 @@ type
   TOrmOAuth2Grant = class(TOrmOAuth2Expiring)
   protected
     fIdent: RawUtf8;
+    fIssuer: RawUtf8;
     fClientId: RawUtf8;
     fSubject: RawUtf8;
     fResource: RawUtf8;
@@ -213,7 +234,8 @@ type
     fCreatedAt: TUnixTime;
     fRevoked: boolean;
   public
-    /// create the ClientId index, for Purge() and ClientGrants()
+    /// create the ClientId index, for Purge() and ClientGrants(), and the
+    // Subject index, for SubjectGrants()
     class procedure InitializeTable(const Server: IRestOrmServer;
       const FieldName: RawUtf8; Options: TOrmInitializeTableOptions); override;
     /// set all fields from the record
@@ -224,11 +246,14 @@ type
     /// the opaque random identifier of the grant, i.e. its Id
     property Ident: RawUtf8 index 255
       read fIdent write fIdent stored AS_UNIQUE;
+    /// the issuer of the server which created the grant
+    property Issuer: RawUtf8
+      read fIssuer write fIssuer;
     /// the client which obtained the grant
-    property ClientId: RawUtf8 index 256
+    property ClientId: RawUtf8 index 512
       read fClientId write fClientId;
     /// the user, or the client_id for client_credentials
-    property Subject: RawUtf8
+    property Subject: RawUtf8 index 512
       read fSubject write fSubject;
     /// the audience of the access tokens
     property Resource: RawUtf8
@@ -397,10 +422,16 @@ type
     destructor Destroy; override;
     /// IOAuth2Store methods
     function AddClient(const Client: TOAuth2ClientInfo): boolean;
+    /// add or replace the client of a metadata document, as
+    // IOAuth2Store.SaveDocument
+    // - of several processes adding the same new document, one wins and the
+    // others keep its row, i.e. the content of the same URL
+    function SaveDocument(const Client: TOAuth2ClientInfo): boolean;
     function GetClient(const ClientId: RawUtf8;
       out Client: TOAuth2ClientInfo): boolean;
     function DeleteClient(const ClientId: RawUtf8): boolean;
     function ClientGrants(const ClientId: RawUtf8): TRawUtf8DynArray;
+    function SubjectGrants(const Subject: RawUtf8): TOAuth2GrantDynArray;
     procedure TouchClient(const ClientId: RawUtf8; Now: TUnixTime);
     function AddPending(const Pending: TOAuth2PendingAuthorization): boolean;
     function GetPending(const Id: RawUtf8;
@@ -506,6 +537,8 @@ begin
   fIsDynamic := Value.IsDynamic;
   fCreatedAt := Value.CreatedAt;
   fUsedAt := Value.UsedAt;
+  fDocumentFetchedAt := Value.DocumentFetchedAt;
+  fDocumentExpiresAt := Value.DocumentExpiresAt;
 end;
 
 procedure TOrmOAuth2Client.ToRecord(out Value: TOAuth2ClientInfo);
@@ -520,6 +553,8 @@ begin
   Value.IsDynamic := fIsDynamic;
   Value.CreatedAt := fCreatedAt;
   Value.UsedAt := fUsedAt;
+  Value.DocumentFetchedAt := fDocumentFetchedAt;
+  Value.DocumentExpiresAt := fDocumentExpiresAt;
 end;
 
 
@@ -540,7 +575,9 @@ procedure TOrmOAuth2Pending.FromRecord(
   const Value: TOAuth2PendingAuthorization);
 begin
   fIdent := Value.Id;
+  fIssuer := Value.Issuer;
   fClientId := Value.ClientId;
+  fClientIsDocument := Value.ClientIsDocument;
   fClientName := Value.ClientName;
   fRedirectUri := Value.RedirectUri;
   fState := Value.State;
@@ -553,7 +590,9 @@ end;
 procedure TOrmOAuth2Pending.ToRecord(out Value: TOAuth2PendingAuthorization);
 begin
   Value.Id := fIdent;
+  Value.Issuer := fIssuer;
   Value.ClientId := fClientId;
+  Value.ClientIsDocument := fClientIsDocument;
   Value.ClientName := fClientName;
   Value.RedirectUri := fRedirectUri;
   Value.State := fState;
@@ -576,6 +615,7 @@ end;
 procedure TOrmOAuth2Code.FromRecord(const Value: TOAuth2Code);
 begin
   fHash := Value.Hash;
+  fIssuer := Value.Issuer;
   fClientId := Value.ClientId;
   fRedirectUri := Value.RedirectUri;
   fCodeChallenge := Value.CodeChallenge;
@@ -589,6 +629,7 @@ end;
 procedure TOrmOAuth2Code.ToRecord(out Value: TOAuth2Code);
 begin
   Value.Hash := fHash;
+  Value.Issuer := fIssuer;
   Value.ClientId := fClientId;
   Value.RedirectUri := fRedirectUri;
   Value.CodeChallenge := fCodeChallenge;
@@ -606,12 +647,16 @@ class procedure TOrmOAuth2Grant.InitializeTable(const Server: IRestOrmServer;
   const FieldName: RawUtf8; Options: TOrmInitializeTableOptions);
 begin
   inherited InitializeTable(Server, FieldName, Options);
-  CreateIndexes(Server, FieldName, ['ClientId']);
+  CreateIndexes(Server, FieldName, ['ClientId', 'Subject']);
+  if FieldName = 'Issuer' then
+    // a table of the first version: its Subject field had no index
+    CreateIndexes(Server, 'Subject', ['Subject']);
 end;
 
 procedure TOrmOAuth2Grant.FromRecord(const Value: TOAuth2Grant);
 begin
   fIdent := Value.Id;
+  fIssuer := Value.Issuer;
   fClientId := Value.ClientId;
   fSubject := Value.Subject;
   fResource := Value.Resource;
@@ -624,6 +669,7 @@ end;
 procedure TOrmOAuth2Grant.ToRecord(out Value: TOAuth2Grant);
 begin
   Value.Id := fIdent;
+  Value.Issuer := fIssuer;
   Value.ClientId := fClientId;
   Value.Subject := fSubject;
   Value.Resource := fResource;
@@ -818,6 +864,49 @@ begin
   end;
 end;
 
+function TOAuth2OrmStore.SaveDocument(
+  const Client: TOAuth2ClientInfo): boolean;
+var
+  c: TOrmOAuth2Client;
+  created, used: TUnixTime;
+begin
+  result := false;
+  if (Client.ClientId = '') or
+     (Client.DocumentFetchedAt = 0) then
+    exit;
+  c := TOrmOAuth2Client.Create;
+  fSafe.WriteLock;
+  try
+    if RetrieveBy(c, 'ClientId', Client.ClientId) then
+    begin
+      if c.DocumentFetchedAt = 0 then
+        exit; // never overwrite a registered client
+      created := c.CreatedAt;
+      used := c.UsedAt;
+      c.FromRecord(Client);
+      c.CreatedAt := created;
+      c.UsedAt := used;
+      // CreatedAt and UsedAt are not written: another process may touch it
+      result := fOrm.Update(c, 'SecretHash,AuthMethod,GrantTypes,' +
+        'RedirectUris,Scopes,Name,IsDynamic,DocumentFetchedAt,' +
+        'DocumentExpiresAt');
+    end
+    else
+    begin
+      c.ClearProperties;
+      c.FromRecord(Client);
+      result := fOrm.Add(c, {senddata=}true) > 0;
+      if not result then
+        // the unique index refused it: added meanwhile by another process
+        result := RetrieveBy(c, 'ClientId', Client.ClientId) and
+                  (c.DocumentFetchedAt <> 0);
+    end;
+  finally
+    fSafe.WriteUnLock;
+    c.Free;
+  end;
+end;
+
 function TOAuth2OrmStore.GetClient(const ClientId: RawUtf8;
   out Client: TOAuth2ClientInfo): boolean;
 var
@@ -901,6 +990,40 @@ begin
   finally
     fSafe.ReadUnLock;
   end;
+end;
+
+function TOAuth2OrmStore.SubjectGrants(
+  const Subject: RawUtf8): TOAuth2GrantDynArray;
+var
+  g: TOrmOAuth2Grant;
+  n: PtrInt;
+begin
+  result := nil;
+  if Subject = '' then
+    exit;
+  n := 0;
+  fSafe.ReadLock;
+  try
+    // the Subject index of TOrmOAuth2Grant serves this query
+    g := TOrmOAuth2Grant.CreateAndFillPrepare(fOrm, 'Subject=?', [Subject]);
+    try
+      while g.FillOne do
+        // the exact comparison protects from a case-insensitive collation
+        if (g.Subject = Subject) and
+           not g.Revoked then
+        begin
+          if n = length(result) then
+            SetLength(result, NextGrow(n));
+          g.ToRecord(result[n]);
+          inc(n);
+        end;
+    finally
+      g.Free;
+    end;
+  finally
+    fSafe.ReadUnLock;
+  end;
+  SetLength(result, n);
 end;
 
 procedure TOAuth2OrmStore.TouchClient(const ClientId: RawUtf8; Now: TUnixTime);

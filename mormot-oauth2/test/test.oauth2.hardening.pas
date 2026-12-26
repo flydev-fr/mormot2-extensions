@@ -2012,7 +2012,7 @@ begin
   CheckEqual(Token('grant_type=refresh_token&client_id=public-app&' +
     'refresh_token=' + Many('A', 2 shl 20), t), HTTP_BADREQUEST);
   CheckEqual(Token('grant_type=' + Many('A', 2 shl 20), t), HTTP_BADREQUEST);
-  Check(Refused(Authorize(Many('A', 257), APP_CB, VERIFIER)));
+  Check(Refused(Authorize(Many('A', 513), APP_CB, VERIFIER)));
   Check(Refused(Authorize('public-app', APP_CB + Many('/a', 300), VERIFIER)));
   // RFC 6749 3.3: thousands of scopes shall not cost a quadratic time
   bomb := '';

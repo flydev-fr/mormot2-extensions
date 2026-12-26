@@ -276,6 +276,22 @@ function OAuth2FormValue(const Form, Name: RawUtf8): RawUtf8; overload;
 function OAuth2AppendQuery(const Url, Query: RawUtf8): RawUtf8;
 
 
+{ ************ JSON metadata helpers (RFC 7591, RFC 8414) }
+
+/// true if Text contains a character below #32
+function OAuth2HasControlChar(const Text: RawUtf8): boolean;
+
+/// read "Name": "text" of a JSON object
+// - an absent or null member is Value = '', any other type returns false
+function OAuth2JsonText(const Doc: TDocVariantData; const Name: RawUtf8;
+  out Value: RawUtf8): boolean;
+
+/// read "Name": ["text", ...] of a JSON object
+// - an absent member is Present = false, any other type returns false
+function OAuth2JsonTexts(const Doc: TDocVariantData; const Name: RawUtf8;
+  out Values: TRawUtf8DynArray; out Present: boolean): boolean;
+
+
 implementation
 
 
@@ -925,5 +941,56 @@ begin
   else
     result := Url + '?' + Query;
 end;
+
+{ ************ JSON metadata helpers }
+
+function OAuth2HasControlChar(const Text: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := true;
+  for i := 1 to length(Text) do
+    if Text[i] < ' ' then
+      exit;
+  result := false;
+end;
+
+function OAuth2JsonText(const Doc: TDocVariantData; const Name: RawUtf8;
+  out Value: RawUtf8): boolean;
+var
+  i: integer;
+begin
+  i := Doc.GetValueIndex(Name);
+  result := (i < 0) or
+            VarIsEmptyOrNull(Doc.Values[i]);
+  if not result and
+     VarIsString(Doc.Values[i]) then
+  begin
+    VariantToUtf8(Doc.Values[i], Value);
+    result := true;
+  end;
+end;
+
+function OAuth2JsonTexts(const Doc: TDocVariantData; const Name: RawUtf8;
+  out Values: TRawUtf8DynArray; out Present: boolean): boolean;
+var
+  i, j: integer;
+  arr: PDocVariantData;
+begin
+  i := Doc.GetValueIndex(Name);
+  Present := i >= 0;
+  result := not Present;
+  if result or
+     not _SafeArray(Doc.Values[i], arr) then
+    exit;
+  SetLength(Values, arr^.Count);
+  for j := 0 to arr^.Count - 1 do
+    if VarIsString(arr^.Values[j]) then
+      VariantToUtf8(arr^.Values[j], Values[j])
+    else
+      exit;
+  result := true;
+end;
+
 
 end.
