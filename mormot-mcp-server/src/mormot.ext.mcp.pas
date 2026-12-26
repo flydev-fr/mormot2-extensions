@@ -38,11 +38,13 @@ uses
 { ************ Core Types and Authentication Context }
 
 const
-  /// MCP Protocol Version
-  MCP_PROTOCOL_VERSION = '2024-11-05';
+  /// the latest MCP protocol version supported by this unit
+  // - returned by 'initialize' if the client asks for an unknown version
+  MCP_PROTOCOL_VERSION = '2025-11-25';
 
-  /// MCP Protocol Version (2025-03-26 - Streamable HTTP)
-  MCP_PROTOCOL_VERSION_20250326 = '2025-03-26';
+  /// all MCP protocol versions supported by this unit, latest first
+  MCP_PROTOCOL_VERSIONS: array[0..3] of RawUtf8 = (
+    MCP_PROTOCOL_VERSION, '2025-06-18', '2025-03-26', '2024-11-05');
 
   /// JSON-RPC 2.0 Error Codes
   JSONRPC_PARSE_ERROR = -32700;
@@ -133,18 +135,21 @@ type
 
 type
   /// Generate JSON schema from Object RTTI
-  // - generates basic schema with type, properties, and required fields
+  // - generates the type, properties and required fields of a record, with its
+  //   nested records, arrays and enumerations
   TMcpSchemaGenerator = class
   public
     /// Returns a TDocVariantData with schema structure
-    // - all fields are required, unless their name is listed in aOptional
+    // - all fields are required, unless their name is listed in aOptional, e.g.
+    //   'comment', or 'lines.comment' within a nested record or array of records
     class function GenerateSchema(aTypeInfo: PRttiInfo;
       const aOptional: TRawUtf8DynArray = nil): variant;
     /// check some tool arguments against the schema of a record
     // - returns '' if they are valid, or a text naming the wrong fields
     // - needed because RecordLoadJson() would silently load {"a":"x"} as a=0
-    // - integers, numbers, booleans and dates are checked, also when supplied
-    //   as text ("5" is accepted): RecordLoadJson() decides about other types
+    // - integers, numbers, booleans, dates and enumerations are checked, also
+    //   in nested records and arrays: RecordLoadJson() decides about other types
+    // - numbers may be supplied as text ("5" is accepted)
     class function ArgumentsError(aTypeInfo: PRttiInfo; const aArgs: variant;
       const aOptional: TRawUtf8DynArray = nil): RawUtf8;
   end;
@@ -159,7 +164,6 @@ type
   private
     fServerName: RawUtf8;
     fServerVersion: RawUtf8;
-    fProtocolVersion: RawUtf8;
     function CreateResponse(const aRequestId: variant): variant;
     function CreateErrorResponse(const aRequestId: variant; 
       aErrorCode: integer; const aErrorMsg: RawUtf8): variant;
@@ -207,6 +211,7 @@ type
     constructor Create(const aName, aDescription: RawUtf8); virtual;
     /// declare some fields of T which the client may omit
     // - all fields are required by default; an omitted one is 0, false or ''
+    // - use 'lines.comment' for a field of a nested record or array of records
     procedure MarkOptional(const aNames: array of RawUtf8);
     /// IMcpTool implementation
     function GetName: RawUtf8;
@@ -316,6 +321,12 @@ function McpInitJson(var aDoc: TDocVariantData; const aJson: RawUtf8): boolean;
 // - JSONRPC_PARSE_ERROR for invalid JSON, or JSONRPC_INVALID_REQUEST
 function McpJsonErrorCode(const aJson: RawUtf8): integer;
 
+/// check if a protocol version is part of MCP_PROTOCOL_VERSIONS[]
+function McpVersionSupported(const aVersion: RawUtf8): boolean;
+
+/// return MCP_PROTOCOL_VERSIONS[] as text, e.g. for an error message
+function McpVersionsText: RawUtf8;
+
 
 implementation
 
@@ -363,6 +374,26 @@ begin
     result := JSONRPC_PARSE_ERROR;
 end;
 
+function McpVersionSupported(const aVersion: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := true;
+  for i := 0 to high(MCP_PROTOCOL_VERSIONS) do
+    if aVersion = MCP_PROTOCOL_VERSIONS[i] then
+      exit;
+  result := false;
+end;
+
+function McpVersionsText: RawUtf8;
+var
+  i: PtrInt;
+begin
+  result := MCP_PROTOCOL_VERSIONS[0];
+  for i := 1 to high(MCP_PROTOCOL_VERSIONS) do
+    Append(result, ', ', MCP_PROTOCOL_VERSIONS[i]);
+end;
+
 function McpToolError(const aText: RawUtf8): variant;
 begin
   VarClear(result{%H-});
@@ -373,6 +404,67 @@ end;
 
 
 { ************ TMcpSchemaGenerator Implementation }
+
+type
+  TRttiJsonAccess = class(TRttiJson); // to read fJsonReader
+
+const
+  MAX_SCHEMA_DEPTH = 8; // a record may contain an array of itself
+
+function HasCustomJson(aRtti: TRttiCustom): boolean;
+begin
+  // the RTTI does not tell what a custom reader expects
+  result := TRttiJsonAccess(aRtti).fJsonReader.Code <> nil;
+end;
+
+function IsNestedRecord(aRtti: TRttiCustom): boolean;
+begin
+  result := (aRtti.Parser = ptRecord) and
+            (aRtti.Props.Count <> 0) and
+            not HasCustomJson(aRtti);
+end;
+
+function IsNestedArray(aRtti: TRttiCustom): boolean;
+begin
+  result := (aRtti.Parser in [ptArray, ptDynArray]) and
+            (aRtti.ArrayRtti <> nil) and // otherwise stored as binary
+            not HasCustomJson(aRtti);
+end;
+
+function EnumNames(aRtti: TRttiCustom): TRawUtf8DynArray;
+var
+  i: PtrInt;
+begin
+  result := nil;
+  if aRtti.Cache.EnumInfo = nil then
+    exit;
+  for i := aRtti.Cache.EnumMin to aRtti.Cache.EnumMax do
+    if aRtti.Cache.EnumCustomText <> nil then
+      AddRawUtf8(result, aRtti.Cache.EnumCustomText^[i])
+    else
+      AddRawUtf8(result, ToUtf8(aRtti.Cache.EnumInfo^.GetEnumNameOrd(i)^));
+end;
+
+function IsEnumName(aRtti: TRttiCustom; const aValue: variant): boolean;
+var
+  text: RawUtf8;
+  wasString: boolean;
+  v: PtrInt;
+begin
+  VariantToUtf8(aValue, text, wasString);
+  v := -1;
+  if wasString then
+    v := aRtti.GetEnumFromText(pointer(text), length(text));
+  result := (v >= 0) and
+            (v >= PtrInt(aRtti.Cache.EnumMin)) and
+            (v <= PtrInt(aRtti.Cache.EnumMax));
+end;
+
+function EnumNamesArray(aRtti: TRttiCustom): variant;
+begin
+  VarClear(result);
+  TDocVariantData(result).InitArrayFrom(EnumNames(aRtti), JSON_FAST);
+end;
 
 // returns '' if aValue can be loaded as aRtti, or the expected type
 function ArgumentExpected(aRtti: TRttiCustom; const aValue: variant): RawUtf8;
@@ -395,6 +487,12 @@ begin
       result := 'number';
     ptDateTime, ptDateTimeMS:
       result := 'ISO 8601 date';
+    ptEnumeration:
+      begin
+        if HasCustomJson(aRtti) then
+          exit;
+        result := 'one of ' + RawUtf8ArrayToCsv(EnumNames(aRtti), ', ');
+      end;
   else
     exit; // RecordLoadJson() will decide
   end;
@@ -420,6 +518,16 @@ begin
     ptUnixTime, ptUnixMSTime:
       if ToInt64(text, i64) or
          (Iso8601ToDateTime(text) <> 0) then
+        result := '';
+    ptEnumeration:
+      if wasString then
+      begin
+        if IsEnumName(aRtti, aValue) then
+          result := '';
+      end
+      else if ToInt64(text, i64) and
+              (i64 >= aRtti.Cache.EnumMin) and
+              (i64 <= aRtti.Cache.EnumMax) then
         result := '';
     ptQWord:
       if VarIsType(aValue, varWord64) or
@@ -461,14 +569,108 @@ begin
   end;
 end;
 
+procedure CheckFields(aRtti: TRttiCustom; aDoc: PDocVariantData;
+  const aPath, aOptionalPath: RawUtf8; const aOptional: TRawUtf8DynArray;
+  var aWrong, aMissing: RawUtf8); forward;
+
+procedure CheckValue(aRtti: TRttiCustom; const aValue: variant;
+  const aPath, aOptionalPath: RawUtf8; const aOptional: TRawUtf8DynArray;
+  var aWrong, aMissing: RawUtf8);
+var
+  doc: PDocVariantData;
+  item: TRttiCustom;
+  expected: RawUtf8;
+  i: PtrInt;
+begin
+  if aRtti = nil then
+    exit;
+  expected := '';
+  if IsNestedRecord(aRtti) then
+    if _Safe(aValue, doc) and
+       not doc^.IsArray then
+      CheckFields(aRtti, doc, aPath + '.', aOptionalPath + '.', aOptional,
+        aWrong, aMissing)
+    else
+      expected := 'object'
+  else if IsNestedArray(aRtti) then
+    if _Safe(aValue, doc) and
+       not doc^.IsObject then
+    begin
+      item := aRtti.ArrayRtti;
+      if (aRtti.Parser = ptArray) and
+         (doc^.Count <> aRtti.Cache.ItemCount) then
+        FormatUtf8('array of % items', [aRtti.Cache.ItemCount], expected)
+      else
+      for i := 0 to doc^.Count - 1 do
+      begin
+        CheckValue(item, doc^.Values[i], FormatUtf8('%[%]', [aPath, i]),
+          aOptionalPath, aOptional, aWrong, aMissing);
+        if (aWrong <> '') or
+           (aMissing <> '') then
+          exit; // one wrong item is enough
+      end;
+    end
+    else
+      expected := 'array'
+  else if (aRtti.Parser = ptSet) and
+          not HasCustomJson(aRtti) then
+    // RecordLoadJson() would silently ignore any unknown name
+    if _Safe(aValue, doc) and
+       not doc^.IsObject then
+    begin
+      for i := 0 to doc^.Count - 1 do
+        if not IsEnumName(aRtti, doc^.Values[i]) then
+        begin
+          Append(aWrong, [', ', aPath, '[', i, '] (expected one of ',
+            RawUtf8ArrayToCsv(EnumNames(aRtti), ', '), ')']);
+          exit;
+        end;
+    end
+    else
+      expected := 'array'
+  else
+    expected := ArgumentExpected(aRtti, aValue);
+  if expected <> '' then
+    Append(aWrong, [', ', aPath, ' (expected ', expected, ')']);
+end;
+
+procedure CheckFields(aRtti: TRttiCustom; aDoc: PDocVariantData;
+  const aPath, aOptionalPath: RawUtf8; const aOptional: TRawUtf8DynArray;
+  var aWrong, aMissing: RawUtf8);
+var
+  prop: PRttiCustomProp;
+  name: RawUtf8;
+  found: boolean;
+  i, j: PtrInt;
+begin
+  for i := 0 to aRtti.Props.Count - 1 do
+  begin
+    prop := @aRtti.Props.List[i];
+    if prop^.Name = '' then
+      continue;
+    name := LowerCaseU(prop^.Name);
+    found := false;
+    if aDoc <> nil then
+      // check all matches, as RecordLoadJson() is case-insensitive
+      for j := 0 to aDoc^.Count - 1 do
+        if IdemPropNameU(aDoc^.Names[j], prop^.Name) then
+        begin
+          found := true;
+          CheckValue(prop^.Value, aDoc^.Values[j], aPath + name,
+            aOptionalPath + name, aOptional, aWrong, aMissing);
+        end;
+    if not found and
+       (FindPropName(aOptional, aOptionalPath + name) < 0) then
+      Append(aMissing, [', ', aPath, name]);
+  end;
+end;
+
 class function TMcpSchemaGenerator.ArgumentsError(aTypeInfo: PRttiInfo;
   const aArgs: variant; const aOptional: TRawUtf8DynArray): RawUtf8;
 var
   rc: TRttiCustom;
   doc: PDocVariantData;
-  prop: PRttiCustomProp;
-  name, expected, missing: RawUtf8;
-  i, j: PtrInt;
+  wrong, missing: RawUtf8;
 begin
   result := '';
   doc := nil;
@@ -482,32 +684,9 @@ begin
   rc := Rtti.RegisterType(aTypeInfo);
   if rc = nil then
     exit;
-  missing := '';
-  for i := 0 to rc.Props.Count - 1 do
-  begin
-    prop := @rc.Props.List[i];
-    if prop^.Name = '' then
-      continue;
-    name := LowerCaseU(prop^.Name);
-    expected := '?';
-    if doc <> nil then
-      // check all matches, as RecordLoadJson() is case-insensitive
-      for j := 0 to doc^.Count - 1 do
-        if IdemPropNameU(doc^.Names[j], prop^.Name) then
-        begin
-          expected := ArgumentExpected(prop^.Value, doc^.Values[j]);
-          if expected <> '' then
-          begin
-            Append(result, [', ', name, ' (expected ', expected, ')']);
-            break;
-          end;
-        end;
-    if (expected = '?') and
-       (FindPropName(aOptional, name) < 0) then
-      Append(missing, [', ', name]);
-  end;
-  if result <> '' then
-    result := 'invalid arguments: ' + copy(result, 3, maxInt);
+  CheckFields(rc, doc, '', '', aOptional, wrong, missing);
+  if wrong <> '' then
+    result := 'invalid arguments: ' + copy(wrong, 3, maxInt);
   if missing <> '' then
   begin
     if result <> '' then
@@ -516,103 +695,129 @@ begin
   end;
 end;
 
+procedure AddFields(aRtti: TRttiCustom; const aOptionalPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aDepth: integer;
+  var aSchema: TDocVariantData); forward;
+
+// fill aSchema with the JSON schema of a value - with no "type" if any JSON is
+// possible
+procedure AddType(aRtti: TRttiCustom; const aOptionalPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aDepth: integer;
+  var aSchema: TDocVariantData);
+var
+  items: TDocVariantData;
+begin
+  if aRtti = nil then
+  begin
+    aSchema.AddValue('type', 'string');
+    exit;
+  end;
+  case aRtti.Parser of
+    ptBoolean:
+      aSchema.AddValue('type', 'boolean');
+    ptByte, ptCardinal, ptInt64, ptInteger, ptQWord, ptWord, ptOrm,
+    ptUnixTime, ptUnixMSTime:
+      aSchema.AddValue('type', 'integer');
+    ptCurrency, ptDouble, ptExtended, ptSingle:
+      aSchema.AddValue('type', 'number');
+    ptDateTime, ptDateTimeMS: // as ISO 8601 text
+      begin
+        aSchema.AddValue('type', 'string');
+        if aRtti.Info = TypeInfo(TDate) then
+          aSchema.AddValue('format', 'date')
+        else
+          // no 'date-time' format: it requires a time zone, which TDateTime
+          // does not store
+          aSchema.AddValue('description',
+            'ISO 8601 date and time, without time zone, e.g. 2026-01-31T14:30:00');
+      end;
+    ptEnumeration:
+      if not HasCustomJson(aRtti) then
+      begin
+        aSchema.AddValue('type', 'string');
+        aSchema.AddValue('enum', EnumNamesArray(aRtti));
+      end;
+    ptSet:
+      if not HasCustomJson(aRtti) then
+      begin
+        aSchema.AddValue('type', 'array');
+        aSchema.AddValue('items', _ObjFast(['type', 'string',
+          'enum', EnumNamesArray(aRtti)]));
+      end;
+    ptArray, ptDynArray:
+      if IsNestedArray(aRtti) then
+      begin
+        aSchema.AddValue('type', 'array');
+        if aDepth >= MAX_SCHEMA_DEPTH then
+          exit;
+        items.InitObject([], JSON_FAST);
+        AddType(aRtti.ArrayRtti, aOptionalPath, aOptional, aDepth + 1, items);
+        aSchema.AddValue('items', variant(items));
+        if aRtti.Parser = ptArray then
+        begin
+          aSchema.AddValue('minItems', aRtti.Cache.ItemCount);
+          aSchema.AddValue('maxItems', aRtti.Cache.ItemCount);
+        end;
+      end;
+    ptRecord:
+      if not HasCustomJson(aRtti) then
+      begin
+        aSchema.AddValue('type', 'object');
+        if IsNestedRecord(aRtti) and
+           (aDepth < MAX_SCHEMA_DEPTH) then
+          AddFields(aRtti, aOptionalPath + '.', aOptional, aDepth + 1, aSchema);
+      end;
+    ptClass, ptInterface:
+      aSchema.AddValue('type', 'object');
+    ptVariant, ptRawJson, ptCustom:
+      ; // anything
+  else
+    aSchema.AddValue('type', 'string');
+  end;
+end;
+
+procedure AddFields(aRtti: TRttiCustom; const aOptionalPath: RawUtf8;
+  const aOptional: TRawUtf8DynArray; aDepth: integer;
+  var aSchema: TDocVariantData);
+var
+  prop: PRttiCustomProp;
+  props, required, one: TDocVariantData;
+  name: RawUtf8;
+  i: PtrInt;
+begin
+  props.InitObject([], JSON_FAST);
+  required.InitArray([], JSON_FAST);
+  for i := 0 to aRtti.Props.Count - 1 do
+  begin
+    prop := @aRtti.Props.List[i];
+    if prop^.Name = '' then
+      continue;
+    name := LowerCaseU(prop^.Name);
+    one.InitObject([], JSON_FAST);
+    AddType(prop^.Value, aOptionalPath + name, aOptional, aDepth, one);
+    props.AddValue(name, variant(one));
+    one.Clear; // InitObject() does not release the previous values
+    if FindPropName(aOptional, aOptionalPath + name) < 0 then
+      required.AddItem(name);
+  end;
+  aSchema.AddValue('properties', variant(props));
+  if required.Count > 0 then
+    aSchema.AddValue('required', variant(required));
+end;
+
 class function TMcpSchemaGenerator.GenerateSchema(aTypeInfo: PRttiInfo;
   const aOptional: TRawUtf8DynArray): variant;
 var
   rc: TRttiCustom;
-  prop: PRttiCustomProp;
-  props, schema: TDocVariantData;
-  required: TDocVariantData;
-  i: PtrInt;
-  propSchema: TDocVariantData;
-  jsonType: RawUtf8;
-
-  function JsonTypeFromRtti(const aRtti: TRttiCustom): RawUtf8;
-  begin
-    if aRtti = nil then
-    begin
-      result := 'string';
-      exit;
-    end;
-    case aRtti.Parser of
-      ptBoolean:
-        result := 'boolean';
-      ptByte, ptCardinal, ptInt64, ptInteger, ptQWord, ptWord, ptOrm,
-      ptUnixTime, ptUnixMSTime:
-        result := 'integer';
-      ptCurrency, ptDouble, ptExtended, ptSingle:
-        result := 'number';
-      ptDateTime, ptDateTimeMS, // as ISO 8601 text
-      ptRawByteString, ptRawJson, ptRawUtf8, ptString, ptSynUnicode,
-      ptUnicodeString, ptWideString, ptWinAnsi, ptGuid, ptHash128, ptHash256,
-      ptHash512, ptTimeLog, ptPUtf8Char, ptEnumeration:
-        result := 'string';
-      ptSet, ptArray, ptDynArray:
-        result := 'array';
-      ptRecord, ptClass, ptInterface:
-        result := 'object';
-      ptVariant, ptCustom:
-        result := 'object';
-    else
-      result := 'string';
-    end;
-  end;
+  schema: TDocVariantData;
 begin
-  // Initialize schema structure
   schema.InitObject(['type', 'object'], JSON_FAST);
-  props.InitObject([], JSON_FAST);
-  required.InitArray([], JSON_FAST);
-
-  // Get RTTI context for the supplied type
-  if aTypeInfo = nil then
+  if aTypeInfo <> nil then
   begin
-    result := variant(schema);
-    exit;
+    rc := Rtti.RegisterType(aTypeInfo);
+    if rc <> nil then
+      AddFields(rc, '', aOptional, 0, schema);
   end;
-  rc := Rtti.RegisterType(aTypeInfo);
-  if rc = nil then
-  begin
-    result := variant(schema);
-    exit;
-  end;
-
-  // Iterate through properties
-  for i := 0 to rc.Props.Count - 1 do
-  begin
-    prop := @rc.Props.List[i];
-    if prop.Name = '' then
-      continue;
-
-    // Initialize property schema
-    propSchema.InitObject([], JSON_FAST);
-
-    // Determine JSON type from RTTI
-    jsonType := JsonTypeFromRtti(prop.Value);
-
-    propSchema.AddValue('type', jsonType);
-    if (prop.Value <> nil) and
-       (prop.Value.Parser in [ptDateTime, ptDateTimeMS]) then
-      if prop.Value.Info = TypeInfo(TDate) then
-        propSchema.AddValue('format', 'date')
-      else
-        // no 'date-time' format: it requires a time zone, which TDateTime
-        // does not store
-        propSchema.AddValue('description',
-          'ISO 8601 date and time, without time zone, e.g. 2026-01-31T14:30:00');
-
-    // Add to properties
-    props.AddValue(LowerCaseU(prop.Name), variant(propSchema));
-    propSchema.Clear; // InitObject() does not release the previous values
-
-    // All properties are required, unless specified otherwise
-    if FindPropName(aOptional, prop.Name) < 0 then
-      required.AddItem(LowerCaseU(prop.Name));
-  end;
-
-  schema.AddValue('properties', variant(props));
-  if required.Count > 0 then
-    schema.AddValue('required', variant(required));
-
   result := variant(schema);
 end;
 
@@ -624,7 +829,6 @@ begin
   inherited Create;
   fServerName := aServerName;
   fServerVersion := aServerVersion;
-  fProtocolVersion := MCP_PROTOCOL_VERSION;
 end;
 
 function TMcpJsonRpcProcessor.CreateResponse(const aRequestId: variant): variant;
@@ -712,9 +916,16 @@ end;
 function TMcpJsonRpcProcessor.HandleInitialize(const aParams: variant): variant;
 var
   result_doc, capabilities, serverInfo: TDocVariantData;
+  doc: PDocVariantData;
+  version: RawUtf8;
 begin
-  result_doc.InitObject(['protocolVersion', fProtocolVersion], JSON_FAST);
-  
+  // use the version of the client if possible, or propose our latest one
+  if not _Safe(aParams, doc) or
+     not doc^.GetAsRawUtf8('protocolVersion', version) or
+     not McpVersionSupported(version) then
+    version := MCP_PROTOCOL_VERSION;
+  result_doc.InitObject(['protocolVersion', version], JSON_FAST);
+
   // Add capabilities
   capabilities.InitObject([], JSON_FAST);
   capabilities.AddValue('tools', _ObjFast([]));

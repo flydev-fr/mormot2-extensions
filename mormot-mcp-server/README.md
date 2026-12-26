@@ -8,6 +8,11 @@ Pure mORMot v2 implementation of the Model Context Protocol (MCP) with JSON‑RP
 ### Next step
 - Integrate the MCP server into your favorite tool - see [preview](#preview)
 
+## Protocol versions
+- 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. The server uses the version asked by the client, or proposes 2025-11-25.
+- A HTTP request with another version in its `MCP-Protocol-Version` header gets a 400.
+- Clients which try 2026-07-28 first, as Claude Code does, fall back to one of those.
+
 ## Demos (each is a separate program)
 - `demo.mcp.jsonrpc`  
   In‑process JSON‑RPC demo (no network).
@@ -33,7 +38,8 @@ It calls the server from its own proxy, which sends no `Origin`. A web page whic
 - Request bodies are limited to 16 MB: see `MaximumAllowedContentLength`.
 
 ## Tools
-- All fields of the parameters record are required. Call `MarkOptional(['limit'])` on the tool for the others.
+- All fields of the parameters record are required. Call `MarkOptional(['limit'])` on the tool for the others, or `MarkOptional(['lines.comment'])` for a field of a nested record or array of records.
+- The schema describes nested records, arrays, enumerations and sets. A wrong value is named with its path, e.g. `lines[1].qty`. Give a name to your static array and subrange set types: an anonymous `array[0..1] of integer` field has no usable RTTI.
 - Missing or wrong arguments, and exceptions raised by a tool, are returned as a result with `isError: true`, so that the model can correct its call. The tool is not executed with arguments it could not read.
 - `TDateTime` and `TDate` are ISO 8601 text.
 - Negative `ShortInt` and `SmallInt` values are refused, because mORMot reads them as 0: use `integer`.

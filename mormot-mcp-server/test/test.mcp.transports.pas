@@ -361,7 +361,14 @@ begin
     resultDoc := _Safe(resultVar);
     Check(resultDoc^.IsObject);
     Check(resultDoc^.GetAsRawUtf8('protocolVersion', tmp));
-    CheckEqual(tmp, MCP_PROTOCOL_VERSION);
+    CheckEqual(tmp, '2025-03-26');
+    // the version header is checked if there is one
+    request := '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+    CheckEqual(client.Post('/mcp', request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'MCP-Protocol-Version: 2025-11-25'), HTTP_SUCCESS);
+    CheckEqual(client.Post('/mcp', request, JSON_CONTENT_TYPE,
+      HTTP_KEEPALIVE_MS, 'MCP-Protocol-Version: 2026-07-28'), HTTP_BADREQUEST);
+    Check(PosEx('2025-11-25, 2025-06-18', client.Content) > 0);
     capsDoc := _Safe(resultDoc^.GetValueOrNull('capabilities'));
     Check(capsDoc^.IsObject);
   finally
@@ -994,6 +1001,7 @@ var
   transport: TMcpSseTransport;
   port: integer;
   tool: IMcpTool;
+  client: THttpClientSocket;
   clientGet: THttpClientSocket;
   status: integer;
   content, sessionId, url: RawUtf8;
@@ -1038,6 +1046,14 @@ begin
     th2.WaitFor;
     CheckEqual(th1.Status, HTTP_ACCEPTED);
     CheckEqual(th2.Status, HTTP_ACCEPTED);
+    // the version header is checked if there is one
+    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    try
+      CheckEqual(client.Post(url, request, JSON_CONTENT_TYPE, 0,
+        'MCP-Protocol-Version: 1.0'), HTTP_BADREQUEST);
+    finally
+      client.Free;
+    end;
   finally
     th2.Free;
     th1.Free;
@@ -1346,7 +1362,12 @@ begin
 
     // Verify protocol version is 2025-03-26
     Check(resultDoc^.GetAsRawUtf8('protocolVersion', tmp));
-    CheckEqual(tmp, MCP_PROTOCOL_VERSION_20250326, 'protocol version');
+    CheckEqual(tmp, '2025-03-26', 'protocol version');
+    // the version header is checked if there is one
+    CheckEqual(client.Post('/mcp', '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+      JSON_CONTENT_TYPE, HTTP_KEEPALIVE_MS,
+      'MCP-Protocol-Version: 1.0'), HTTP_BADREQUEST);
+    Check(PosEx('Unsupported protocol version', client.Content) > 0);
   finally
     client.Free;
     if transport <> nil then
@@ -1652,6 +1673,13 @@ begin
     FindNameValue(client.Headers, 'MCP-SESSION-ID:', sessionId);
     sessionId := TrimU(sessionId);
     Check(sessionId <> '', 'session id present');
+
+    // DELETE with an unknown protocol version is refused
+    client.Free;
+    client := THttpClientSocket.Open('127.0.0.1', UInt32ToUtf8(port));
+    CheckEqual(client.Request(transport.Endpoint, 'DELETE', 0,
+      'Mcp-Session-Id: ' + sessionId + #13#10'MCP-Protocol-Version: 1.0',
+      '', ''), HTTP_BADREQUEST);
 
     // DELETE the session using a fresh connection (keep-alive DELETE may timeout)
     client.Free;

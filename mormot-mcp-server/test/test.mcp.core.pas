@@ -49,7 +49,48 @@ type
       const aAuthCtx: TMcpAuthContext): variant; override;
   end;
 
+  TLineParams = packed record
+    Sku: RawUtf8;
+    Qty: integer;
+  end;
+  TLineParamsDynArray = array of TLineParams;
+
+  TOrderParams = packed record
+    Customer: TLineParams;
+    Lines: TLineParamsDynArray;
+    Tags: TRawUtf8DynArray;
+    Ratios: TDoubleDynArray;
+    Extra: variant;
+  end;
+
+  TOrderTool = class(TMcpToolBase<TOrderParams>)
+  protected
+    function ExecuteTyped(const aParams: TOrderParams;
+      const aAuthCtx: TMcpAuthContext): variant; override;
+  end;
+
   {$ifndef FPC} // the mORMot RTTI text has no name for those types
+  TColor = (colRed, colGreen, colBlue);
+  TColors = set of TColor;
+  // named types, since the RTTI of anonymous ones is incomplete
+  TLastColor = colGreen..colBlue;
+  TLastColors = set of TLastColor;
+  TPair = array[0..1] of integer;
+
+  TColorParams = packed record
+    Color: TColor;
+    Colors: TColors;
+    Groups: array of TColors;
+    Last: TLastColors;
+    Pair: TPair;
+  end;
+
+  TColorTool = class(TMcpToolBase<TColorParams>)
+  protected
+    function ExecuteTyped(const aParams: TColorParams;
+      const aAuthCtx: TMcpAuthContext): variant; override;
+  end;
+
   TSignedParams = packed record
     Tiny: ShortInt;
     Short: SmallInt;
@@ -112,6 +153,11 @@ type
     procedure SessionIsNotAuthentication;
     procedure InvalidArguments;
     procedure DateArguments;
+    procedure NestedArguments;
+    {$ifndef FPC}
+    procedure EnumArguments;
+    {$endif FPC}
+    procedure ProtocolVersions;
     procedure ToolExceptions;
   end;
 
@@ -685,6 +731,187 @@ begin
     CheckRefused(server, 'signed', '{"tiny":200,"short":-1}',
       'tiny (expected integer in 0..127), short (expected integer in 0..32767)');
     {$endif FPC}
+  finally
+    server.Free;
+  end;
+end;
+
+function TOrderTool.ExecuteTyped(const aParams: TOrderParams;
+  const aAuthCtx: TMcpAuthContext): variant;
+var
+  i, n: PtrInt;
+begin
+  n := 0;
+  for i := 0 to high(aParams.Lines) do
+    inc(n, aParams.Lines[i].Qty);
+  result := _ObjFast(['content', _ArrFast([_ObjFast(['type', 'text', 'text',
+    FormatUtf8('% % % % %', [aParams.Customer.Sku, length(aParams.Lines), n,
+      length(aParams.Tags), length(aParams.Ratios)])])])]);
+end;
+
+procedure TTestMcpCore.NestedArguments;
+const
+  LINE = '{"type":"object","properties":{"sku":{"type":"string"},' +
+    '"qty":{"type":"integer"}},"required":["sku","qty"]}';
+  CUSTOMER = '{"customer":{"sku":"c","qty":1},';
+  REST = '"tags":["a","b"],"ratios":[1,2.5],"extra":{"any":[1]}}';
+var
+  server: TMcpServer;
+  tool: TOrderTool;
+  text: RawUtf8;
+begin
+  if not RecordHasFields(TypeInfo(TLineParams)) then
+    Rtti.RegisterFromText(TypeInfo(TLineParams), 'Sku:RawUtf8 Qty:integer');
+  Rtti.RegisterType(TypeInfo(TLineParamsDynArray));
+  if not RecordHasFields(TypeInfo(TOrderParams)) then
+    Rtti.RegisterFromText(TypeInfo(TOrderParams), 'Customer:TLineParams ' +
+      'Lines:TLineParamsDynArray Tags:TRawUtf8DynArray Ratios:TDoubleDynArray ' +
+      'Extra:variant');
+  CheckEqual(VariantSaveJson(TMcpSchemaGenerator.GenerateSchema(
+    TypeInfo(TOrderParams))), '{"type":"object","properties":{"customer":' +
+    LINE + ',"lines":{"type":"array","items":' + LINE + '},"tags":{"type":' +
+    '"array","items":{"type":"string"}},"ratios":{"type":"array","items":' +
+    '{"type":"number"}},"extra":{}},"required":["customer","lines","tags",' +
+    '"ratios","extra"]}');
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.RegisterTool(TOrderTool.Create('order', 'Count the lines'));
+    tool := TOrderTool.Create('optional', 'Count the lines');
+    tool.MarkOptional(['lines.qty', 'Customer.Qty', 'tags', 'ratios', 'extra']);
+    server.RegisterTool(tool);
+    server.Start;
+    Check(CallTool(server, 'order', CUSTOMER +
+      '"lines":[{"sku":"a","qty":2},{"Sku":"b","Qty":"3"}],' + REST, text));
+    CheckEqual(text, 'c 2 5 2 2');
+    Check(CallTool(server, 'order', CUSTOMER + '"lines":[],' + REST, text));
+    CheckEqual(text, 'c 0 0 2 2');
+    // the wrong item is named
+    CheckRefused(server, 'order', CUSTOMER +
+      '"lines":[{"sku":"a","qty":2},{"sku":"b","qty":"x"}],' + REST,
+      'lines[1].qty (expected integer)');
+    CheckRefused(server, 'order', CUSTOMER +
+      '"lines":[{"sku":"a","qty":2},{"sku":"b"}],' + REST,
+      'missing arguments: lines[1].qty');
+    CheckRefused(server, 'order', CUSTOMER + '"lines":[5],' + REST,
+      'lines[0] (expected object)');
+    CheckRefused(server, 'order', CUSTOMER + '"lines":{"sku":"a","qty":2},' +
+      REST, 'lines (expected array)');
+    CheckRefused(server, 'order', CUSTOMER + '"lines":null,' + REST,
+      'lines (expected array)');
+    CheckRefused(server, 'order', '{"customer":[],"lines":[],' + REST,
+      'customer (expected object)');
+    CheckRefused(server, 'order', '{"customer":{},"lines":[],' + REST,
+      'missing arguments: customer.sku, customer.qty');
+    CheckRefused(server, 'order', CUSTOMER +
+      '"lines":[],"tags":[],"ratios":[1,"x"],"extra":1}',
+      'ratios[1] (expected number)');
+    // optional nested fields
+    Check(CallTool(server, 'optional',
+      '{"customer":{"sku":"c"},"lines":[{"sku":"a"}]}', text));
+    CheckEqual(text, 'c 1 0 0 0');
+    CheckRefused(server, 'optional',
+      '{"customer":{"sku":"c"},"lines":[{"qty":1}]}',
+      'missing arguments: lines[0].sku');
+    CheckEqual(VariantSaveJson(TMcpSchemaGenerator.ArgumentsError(
+      TypeInfo(TOrderParams), _JsonFast(CUSTOMER + '"lines":[],' + REST))), '""');
+  finally
+    server.Free;
+  end;
+end;
+
+{$ifndef FPC}
+
+function TColorTool.ExecuteTyped(const aParams: TColorParams;
+  const aAuthCtx: TMcpAuthContext): variant;
+begin
+  result := _ObjFast(['content', _ArrFast([_ObjFast(['type', 'text', 'text',
+    FormatUtf8('% %', [ord(aParams.Color), byte(aParams.Colors)])])])]);
+end;
+
+procedure TTestMcpCore.EnumArguments;
+const
+  NAMES = '["colRed","colGreen","colBlue"]';
+  RED = '{"color":"colRed","colors":';
+var
+  server: TMcpServer;
+  tool: TColorTool;
+  text: RawUtf8;
+begin
+  CheckEqual(VariantSaveJson(TMcpSchemaGenerator.GenerateSchema(
+    TypeInfo(TColorParams))), '{"type":"object","properties":{"color":' +
+    '{"type":"string","enum":' + NAMES + '},"colors":{"type":"array",' +
+    '"items":{"type":"string","enum":' + NAMES + '}},"groups":{"type":' +
+    '"array","items":{"type":"array","items":{"type":"string","enum":' +
+    NAMES + '}}},"last":{"type":"array","items":{"type":"string","enum":' +
+    '["colGreen","colBlue"]}},"pair":{"type":"array","items":{"type":' +
+    '"integer"},"minItems":2,"maxItems":2}},' +
+    '"required":["color","colors","groups","last","pair"]}');
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    tool := TColorTool.Create('color', 'Return the values');
+    tool.MarkOptional(['groups', 'last', 'pair']);
+    server.RegisterTool(tool);
+    server.Start;
+    Check(CallTool(server, 'color',
+      '{"color":"colBlue","colors":["colRed","colBlue"]}', text));
+    CheckEqual(text, '2 5');
+    Check(CallTool(server, 'color', '{"color":1,"colors":[]}', text));
+    CheckEqual(text, '1 0');
+    CheckRefused(server, 'color', '{"color":"pink","colors":[]}',
+      'color (expected one of colRed, colGreen, colBlue)');
+    CheckRefused(server, 'color', '{"color":3,"colors":[]}', 'color (');
+    CheckRefused(server, 'color', '{"color":"colRed","colors":["pink"]}',
+      'colors[0] (expected one of colRed');
+    CheckRefused(server, 'color', RED + '"colRed,pink"}',
+      'colors (expected array)');
+    CheckRefused(server, 'color', RED + '[],"groups":[["colRed"],["pink"]]}',
+      'groups[1][0] (expected one of');
+    CheckRefused(server, 'color', RED + '[],"last":["colRed"]}',
+      'last[0] (expected one of colGreen, colBlue)');
+    CheckRefused(server, 'color', RED + '[],"pair":[1]}',
+      'pair (expected array of 2 items)');
+    CheckRefused(server, 'color', RED + '[],"pair":[1,"x"]}',
+      'pair[1] (expected integer)');
+    Check(CallTool(server, 'color', RED + '["colGreen"],"groups":[["colRed"]],' +
+      '"last":["colBlue"],"pair":[1,2]}', text));
+    CheckEqual(text, '0 2');
+  finally
+    server.Free;
+  end;
+end;
+
+{$endif FPC}
+
+procedure TTestMcpCore.ProtocolVersions;
+var
+  server: TMcpServer;
+  i: PtrInt;
+
+  procedure Test(const aParams, aExpected: RawUtf8);
+  var
+    res: variant;
+    version: RawUtf8;
+  begin
+    res := _Safe(_JsonFast(server.ExecuteRequest('{"jsonrpc":"2.0","id":1,' +
+      '"method":"initialize","params":' + aParams + '}')))^.
+        GetValueOrNull('result');
+    Check(_Safe(res)^.GetAsRawUtf8('protocolVersion', version), 'version');
+    CheckEqual(version, aExpected, aParams);
+  end;
+
+begin
+  server := TMcpServer.Create('TestServer', '1.0');
+  try
+    server.Start;
+    // a supported version is returned as such
+    for i := 0 to high(MCP_PROTOCOL_VERSIONS) do
+      Test(FormatUtf8('{"protocolVersion":"%"}', [MCP_PROTOCOL_VERSIONS[i]]),
+        MCP_PROTOCOL_VERSIONS[i]);
+    // or the latest one is proposed
+    Test('{"protocolVersion":"2026-07-28"}', '2025-11-25');
+    Test('{"protocolVersion":"1.0"}', '2025-11-25');
+    Test('{"protocolVersion":5}', '2025-11-25');
+    Test('{}', '2025-11-25');
   finally
     server.Free;
   end;

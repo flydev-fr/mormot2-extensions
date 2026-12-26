@@ -67,6 +67,10 @@ type
     // - returns false and a HTTP 403 content if the origin is not allowed
     function CheckOrigin(Ctxt: THttpServerRequestAbstract;
       const aMore: RawUtf8): boolean;
+    /// check the MCP-Protocol-Version header, if any
+    // - returns false and a JSON error if this version is not supported: the
+    //   MCP specification requires a HTTP 400 in this case
+    function CheckVersion(Ctxt: THttpServerRequestAbstract): boolean;
   public
     /// initialize with MCP server instance
     constructor Create(aServer: TMcpServer); reintroduce; virtual;
@@ -285,7 +289,6 @@ type
     procedure StreamDeferredResponse(const aWrite: TMcpRawWrite;
       const aBody, aOutHeaders: RawUtf8);
     // -- protocol version patching --
-    function PatchProtocolVersion(const aJson: RawUtf8): RawUtf8;
     // -- explicit route callback for DELETE (TOnHttpServerRequest signature) --
     function OnDelete(Ctxt: THttpServerRequestAbstract): cardinal;
   public
@@ -431,6 +434,20 @@ begin
       '"message":"Origin not allowed"}}');
 end;
 
+function TMcpTransportBase.CheckVersion(Ctxt: THttpServerRequestAbstract): boolean;
+var
+  version: RawUtf8;
+begin
+  result := true;
+  if not FindNameValue(Ctxt.InHeaders, 'MCP-PROTOCOL-VERSION:', version) or
+     McpVersionSupported(TrimU(version)) then
+    exit;
+  Ctxt.SetOutJson('{"jsonrpc":"2.0","id":null,"error":{"code":%,"message":' +
+    '"Unsupported protocol version: use %"}}', [JSONRPC_INVALID_REQUEST,
+    McpVersionsText]);
+  result := false;
+end;
+
 function TMcpTransportBase.IsActive: boolean;
 begin
   result := fActive;
@@ -534,7 +551,7 @@ end;
 const
   HTTP_CORS =
     'Access-Control-Allow-Methods: POST, GET, OPTIONS'#13#10 +
-    'Access-Control-Allow-Headers: Content-Type'#13#10 +
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Protocol-Version'#13#10 +
     'Access-Control-Max-Age: 86400'#13#10;
 
 function TMcpHttpTransport.mcp(ctxt: THttpServerRequest): cardinal;
@@ -562,6 +579,9 @@ begin
     Ctxt.SetOutJson('{"error":"Only POST method supported"}');
     exit(HTTP_BADREQUEST);
   end;
+
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
 
   // Read request body
   requestBody := Ctxt.InContent;
@@ -688,7 +708,7 @@ end;
 const
   SSE_CORS =
     'Access-Control-Allow-Methods: POST, GET, OPTIONS'#13#10 +
-    'Access-Control-Allow-Headers: Content-Type'#13#10;
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Protocol-Version'#13#10;
 
 function TMcpSseTransport.MatchesSseEndpoint(const aUrl: RawUtf8): boolean;
 var
@@ -939,6 +959,9 @@ begin
     exit(HTTP_NOTFOUND);
   end;
 
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
+
   // Read request
   requestBody := Ctxt.InContent;
   
@@ -1174,7 +1197,8 @@ end;
 const
   STREAMABLE_CORS =
     'Access-Control-Allow-Methods: POST, GET, DELETE, OPTIONS'#13#10 +
-    'Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id'#13#10 +
+    'Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id, ' +
+      'Mcp-Protocol-Version'#13#10 +
     'Access-Control-Expose-Headers: Mcp-Session-Id'#13#10 +
     'Access-Control-Max-Age: 86400'#13#10;
 
@@ -1201,6 +1225,9 @@ begin
   // --- GET: stubbed, return 405 ---
   if Ctxt.Method = 'GET' then
     exit(HTTP_NOTALLOWED);
+
+  if not CheckVersion(Ctxt) then
+    exit(HTTP_BADREQUEST);
 
   // --- DELETE: session termination ---
   if Ctxt.Method = 'DELETE' then
@@ -1526,11 +1553,7 @@ begin
         end;
       end;
       if not handled then
-      begin
         responseJson := fServer.ExecuteRequest(itemJson, sessionId);
-        if method = 'initialize' then
-          responseJson := PatchProtocolVersion(responseJson);
-      end;
       // final SSE event with the JSON-RPC response for this request
       if responseJson <> '' then
       begin
@@ -1544,21 +1567,6 @@ begin
 
   // terminating zero-length chunk closes the chunked body
   aWrite('0'#13#10#13#10);
-end;
-
-function TMcpStreamableHttpTransport.PatchProtocolVersion(
-  const aJson: RawUtf8): RawUtf8;
-begin
-  // Post-process the initialize response to replace the protocol version.
-  // This is done at the transport layer to avoid changing TMcpServer or
-  // TMcpJsonRpcProcessor interfaces. The server returns '2024-11-05' by default;
-  // the Streamable HTTP transport patches it to '2025-03-26' because this
-  // transport implements the newer spec version.
-  // We anchor the replacement to the exact JSON key-value pair to avoid
-  // accidentally replacing date strings elsewhere in the response.
-  result := StringReplaceAll(aJson,
-    '"protocolVersion":"' + MCP_PROTOCOL_VERSION + '"',
-    '"protocolVersion":"' + MCP_PROTOCOL_VERSION_20250326 + '"');
 end;
 
 
