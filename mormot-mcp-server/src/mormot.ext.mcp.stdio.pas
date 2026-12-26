@@ -23,6 +23,7 @@ uses
   mormot.core.os,
   mormot.core.unicode,
   mormot.core.text,
+  mormot.core.json,
   mormot.core.threads,
   mormot.ext.mcp;
 
@@ -37,6 +38,7 @@ type
   TMcpStdioWorker = class(TSynThread)
   private
     fTransport: TObject;  // TMcpStdioTransport
+    fInputClosed: boolean;
     procedure ProcessLine(const aLine: RawUtf8);
   protected
     procedure Execute; override;
@@ -65,6 +67,8 @@ type
     /// stop stdio communication
     procedure Stop;
     /// check if transport is active
+    // - returns false once the client did close stdin, i.e. the process should
+    //   then exit
     function IsActive: boolean;
     /// process a single request (called by worker thread)
     procedure ProcessRequest(const aRequest: RawUtf8);
@@ -80,9 +84,9 @@ uses
 
 constructor TMcpStdioWorker.Create(aTransport: TObject);
 begin
+  fTransport := aTransport; // before the thread starts
   inherited Create(false);  // Start immediately
   FreeOnTerminate := false;
-  fTransport := aTransport;
 end;
 
 procedure TMcpStdioWorker.ProcessLine(const aLine: RawUtf8);
@@ -95,22 +99,18 @@ procedure TMcpStdioWorker.Execute;
 var
   line: string;
 begin
-  while not SleepOrTerminated(500) do
-  begin
-    try
-      // Read line from stdin
+  try
+    SetTextCodePage(Input, CP_UTF8); // MCP messages are UTF-8 on all systems
+    while not Terminated and
+          not Eof(Input) do // Eof() waits for some input, or the end of stdin
+    begin
       ReadLn(line);
-
-      // Process the line
+      if IOResult <> 0 then
+        break;
       ProcessLine(StringToUtf8(line));
-    except
-      on E: ESynException do
-      begin
-        // EOF or error - terminate gracefully
-        if not Terminated then
-          Terminate;
-      end;
     end;
+  finally
+    fInputClosed := true;
   end;
 end;
 
@@ -133,17 +133,11 @@ begin
 end;
 
 procedure TMcpStdioTransport.WriteOutput(const aLine: RawUtf8);
-var
-  ansiLine: AnsiString;
 begin
   fOutputLock.Lock;
   try
-    {$ifdef OSWINDOWS}
-    ansiLine := Utf8Decode(aLine);
-    WriteLn(ansiLine);
-    {$else}
+    SetTextCodePage(Output, CP_UTF8); // write aLine with no conversion
     WriteLn(aLine);
-    {$endif OSWINDOWS}
     Flush(Output);  // Ensure immediate delivery
   finally
     fOutputLock.UnLock;
@@ -166,11 +160,11 @@ begin
       WriteOutput(response);
       
   except
-    on E: ESynException do
+    on E: Exception do
     begin
       // Log error but don't crash
-      response := '{"jsonrpc":"2.0","error":{"code":-32603,"message":"' + 
-        StringToUtf8(E.Message) + '"},"id":null}';
+      response := '{"jsonrpc":"2.0","error":{"code":-32603,"message":' +
+        QuotedStrJson(StringToUtf8(E.Message)) + '},"id":null}';
       WriteOutput(response);
     end;
   end;
@@ -207,7 +201,9 @@ end;
 
 function TMcpStdioTransport.IsActive: boolean;
 begin
-  result := fActive;
+  result := fActive and
+            ((fWorker = nil) or
+             not fWorker.fInputClosed);
 end;
 
 

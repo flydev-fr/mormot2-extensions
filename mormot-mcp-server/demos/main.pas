@@ -96,11 +96,14 @@ begin
   {$endif WITH_LOGS}
 
   try
-    ConsoleWrite('mORMot MCP Server Example', ccLightCyan);
-    ConsoleWrite('================================', ccLightGray);
-    ConsoleWrite('Build: demo server', ccLightGray);
-    ConsoleWrite('Modes: jsonrpc (default), http, stdio', ccLightGray);
-    ConsoleWriteLn;
+    if ParamStr(1) <> 'stdio' then // stdout is only for MCP messages
+    begin
+      ConsoleWrite('mORMot MCP Server Example', ccLightCyan);
+      ConsoleWrite('================================', ccLightGray);
+      ConsoleWrite('Build: demo server', ccLightGray);
+      ConsoleWrite('Modes: jsonrpc (default), http, stdio', ccLightGray);
+      ConsoleWriteLn;
+    end;
 
     if ParamCount > 0 then
     begin
@@ -327,10 +330,11 @@ var
   ipTool: IMcpTool;
   paintTool: IMcpTool;
 begin
-  ConsoleWrite('STDIO transport demo', ccLightCyan);
-  ConsoleWrite('About: JSON-RPC over stdin/stdout for piping.', ccLightGray);
-  ConsoleWrite('Status: ready - stdin in, stdout out', ccLightGray);
-  ConsoleWrite('Example request: {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', ccYellow);
+  // stdout is only for MCP messages: write anything else to stderr
+  writeln(ErrOutput, 'STDIO transport demo');
+  writeln(ErrOutput, 'About: JSON-RPC over stdin/stdout for piping.');
+  writeln(ErrOutput, 'Status: ready - stdin in, stdout out');
+  writeln(ErrOutput, 'Example request: {"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}');
   
   server := TMcpServer.Create('StdioTestServer', '1.0');
   try
@@ -343,7 +347,7 @@ begin
     transport := TMcpStdioTransport.Create(server);
     try
       transport.Start;
-      ConsoleWrite('SUCCESS - waiting for requests (Ctrl+C to stop).', ccLightGreen);
+      writeln(ErrOutput, 'SUCCESS - waiting for requests (Ctrl+C to stop).');
       
       // Wait for Ctrl+C or EOF
       while transport.IsActive do
