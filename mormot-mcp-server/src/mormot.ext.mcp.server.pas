@@ -56,6 +56,7 @@ type
     fHost: RawUtf8;
     fCorsEnabled: boolean;
     fCorsOrigins: RawUtf8;
+    fMaximumAllowedContentLength: Int64;
     /// the 'host:port' to bind
     function BindAddress: RawUtf8;
     /// extract the Origin header, and check it against CorsOrigins
@@ -93,6 +94,11 @@ type
     // - clients which are not web browsers send no Origin, and are accepted
     // - '*' accepts any web page: never use it on a server without authentication
     property CorsOrigins: RawUtf8 read fCorsOrigins write fCorsOrigins;
+    /// the biggest request body accepted over HTTP, in bytes (default: 16 MB)
+    // - anything bigger gets a HTTP 413, before being loaded in memory
+    // - set 0 for no limit - to be set before Start
+    property MaximumAllowedContentLength: Int64
+      read fMaximumAllowedContentLength write fMaximumAllowedContentLength;
   end;
 
 
@@ -362,6 +368,7 @@ begin
   fPort := 3000;
   fHost := '127.0.0.1';
   fCorsEnabled := true;
+  fMaximumAllowedContentLength := 16 shl 20;
 end;
 
 function TMcpTransportBase.BindAddress: RawUtf8;
@@ -593,6 +600,7 @@ begin
   //    fHttpServer.Async.SetCpuAffinity(pin2Core);
   fHttpServer.HttpQueueLength := 10000; // needed e.g. from wrk/ab benchmarks
   fHttpServer.ServerName := 'MMCP-HTTP';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
   // use default routing using RTTI on the TRawAsyncServer published methods
   fHttpServer.Route.RunMethods(
     [urmGet, urmPost, urmOptions, urmPut, urmDelete, urmPatch], self);
@@ -992,6 +1000,7 @@ begin
      hsoIncludeDateHeader  // required by TFB General Test Requirements #5
     ]);
   fHttpServer.ServerName := 'MMCP-SSE';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
 
   TMcpSseAsyncServer(fHttpServer).Transport := self;
 
@@ -1136,6 +1145,7 @@ begin
   TMcpStreamableAsyncServer(fHttpServer).Transport := self;
   fHttpServer.HttpQueueLength := 10000;
   fHttpServer.ServerName := 'MMCP-Streamable';
+  fHttpServer.MaximumAllowedContentLength := fMaximumAllowedContentLength;
   // RTTI-based route publishing: the published 'mcp' method handles /mcp
   // for GET, POST, OPTIONS, PUT, PATCH (not DELETE — RTTI doesn't route it)
   fHttpServer.Route.RunMethods(
@@ -1216,10 +1226,8 @@ begin
     exit(415); // Unsupported Media Type
 
   // --- Parse body: detect batch (array) vs single message (object) ---
-  // Use InitJson (not InitJsonInPlace) because InContent may be a shared
-  // reference-counted string — modifying it in-place causes EInvalidPointer.
   body := Ctxt.InContent;
-  doc.InitJson(body, JSON_FAST);
+  McpInitJson(doc, body);
 
   // Normalize: wrap single message in an array for uniform processing.
   // The transport parses batches itself and delegates individual messages
@@ -1231,10 +1239,15 @@ begin
     // Copy the single object to a local variant BEFORE reinitializing doc,
     // to avoid memory corruption (doc would be destroyed while still being read)
     singleItem := variant(doc);
+    doc.Clear; // InitArray() does not release the previous values
     doc.InitArray([singleItem], JSON_FAST);
   end;
   if not doc.IsArray or (doc.Count = 0) then
+  begin
+    Ctxt.SetOutJson('{"jsonrpc":"2.0","id":null,"error":{"code":%,' +
+      '"message":"Invalid JSON-RPC request"}}', [McpJsonErrorCode(body)]);
     exit(HTTP_BADREQUEST);
+  end;
 
   // --- Classify messages and detect if any are requests ---
   hasRequest := false;
@@ -1245,7 +1258,7 @@ begin
     // A request has 'method' and 'id'; a notification has 'method' but no 'id'
     if item^.GetAsRawUtf8('method', method) then
     begin
-      if not VarIsVoid(item^.GetValueOrNull('id')) then
+      if item^.GetValueIndex('id') >= 0 then
       begin
         hasRequest := true;
         if method = 'initialize' then
@@ -1454,10 +1467,11 @@ begin
     fSessions.TryGetValue(sessionId, session);
 
   // Re-parse the request body (same normalization as mcp()).
-  doc.InitJson(aBody, JSON_FAST);
+  McpInitJson(doc, aBody);
   if doc.IsObject then
   begin
     singleItem := variant(doc);
+    doc.Clear; // InitArray() does not release the previous values
     doc.InitArray([singleItem], JSON_FAST);
   end;
 
@@ -1485,7 +1499,7 @@ begin
       if not item^.GetAsRawUtf8('method', method) then
         continue; // skip responses (no 'method' field)
       itemJson := item^.ToJson;
-      if VarIsVoid(item^.GetValueOrNull('id')) then
+      if item^.GetValueIndex('id') < 0 then
       begin
         // notification: process silently, no SSE event
         fServer.ExecuteRequest(itemJson, sessionId);
@@ -1566,8 +1580,6 @@ end;
 
 destructor TMcpStreamableSession.Destroy;
 begin
-  ConsoleWrite('Destroying session');
-      
   inherited;
 end;
 
